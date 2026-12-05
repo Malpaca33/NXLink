@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nxlink.app.R
 import com.nxlink.app.ble.BleProximityClient.LinkState
+import com.nxlink.app.clipboard.ShizukuBridge
 import com.nxlink.app.protocol.CryptoEngine
 import com.nxlink.app.service.DaemonState
 import com.nxlink.app.service.NXLinkDaemonService
@@ -138,6 +139,12 @@ private fun HomeScreen() {
     }
     LaunchedEffect(hasCode) {
         if (!hasCode) showSettings = true
+    }
+    LaunchedEffect(Unit) {
+        if (ShizukuBridge.isRunning() && !ShizukuBridge.isAuthorized()) {
+            delay(800)
+            ShizukuBridge.requestPermission()
+        }
     }
     LaunchedEffect(message) {
         if (message != null) {

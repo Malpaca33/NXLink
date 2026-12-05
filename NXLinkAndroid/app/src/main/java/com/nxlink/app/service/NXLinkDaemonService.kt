@@ -14,6 +14,8 @@ import android.util.Log
 import com.nxlink.app.ble.BleProximityClient
 import com.nxlink.app.clipboard.ClipboardProvider
 import com.nxlink.app.clipboard.ForegroundClipboardProvider
+import com.nxlink.app.clipboard.ShizukuBridge
+import com.nxlink.app.clipboard.ShizukuClipboardProvider
 import com.nxlink.app.protocol.CryptoEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -143,7 +145,14 @@ class NXLinkDaemonService : Service() {
             return
         }
 
-        clipboard = ForegroundClipboardProvider(this)
+        clipboard = if (ShizukuBridge.isAuthorized()) {
+            ShizukuClipboardProvider(this)
+        } else {
+            ForegroundClipboardProvider(this)
+        }
+        if (ShizukuBridge.isRunning() && !ShizukuBridge.isAuthorized()) {
+            ShizukuBridge.requestPermission()
+        }
         DaemonState.backend.value = clipboard.backendLabel
 
         client = BleProximityClient(
