@@ -130,7 +130,11 @@ object ShizukuBridge {
     }
 
     fun readPrimaryText(context: Context): String? {
-        val service = clipboardService() ?: return null
+        val service = clipboardService()
+        if (service == null) {
+            android.util.Log.w("NXLinkShizuku", "clipboardService=null authorized=" + isAuthorized() + " running=" + isRunning())
+            return null
+        }
         val method = service.javaClass.methods.firstOrNull { it.name == "getPrimaryClip" } ?: return null
         val args = method.parameterTypes.mapIndexed { index, type ->
             when {
@@ -140,7 +144,16 @@ object ShizukuBridge {
                 else -> null
             }
         }.toTypedArray()
-        val clip = runCatching { method.invoke(service, *args) as? ClipData }.getOrNull() ?: return null
+        val clip = try {
+            method.invoke(service, *args) as? ClipData
+        } catch (t: Throwable) {
+            android.util.Log.e("NXLinkShizuku", "invoke " + method.name + " failed", t)
+            return null
+        }
+        if (clip == null) {
+            android.util.Log.w("NXLinkShizuku", "clip=null method=" + method.name + " params=" + method.parameterTypes.joinToString { it.simpleName })
+            return null
+        }
         if (clip.itemCount == 0) return null
         return clip.getItemAt(0).text?.toString()
     }

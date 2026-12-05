@@ -145,11 +145,8 @@ class NXLinkDaemonService : Service() {
             return
         }
 
-        clipboard = if (ShizukuBridge.isAuthorized()) {
-            ShizukuClipboardProvider(this)
-        } else {
-            ForegroundClipboardProvider(this)
-        }
+        clipboard = ForegroundClipboardProvider(this)
+        android.util.Log.i("NXLinkShizuku", "running=" + ShizukuBridge.isRunning() + " authorized=" + ShizukuBridge.isAuthorized() + " backend=" + clipboard.backendLabel)
         if (ShizukuBridge.isRunning() && !ShizukuBridge.isAuthorized()) {
             ShizukuBridge.requestPermission()
         }
