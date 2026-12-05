@@ -85,6 +85,8 @@ class NXLinkDaemonService : Service() {
         private const val CHANNEL_ID = "nxlink_daemon"
         private const val NOTIFICATION_ID = 1001
         const val ACTION_STOP = "com.nxlink.app.action.STOP"
+        const val ACTION_SEND_CLIP = "com.nxlink.app.action.SEND_CLIP"
+        const val EXTRA_CLIP_TEXT = "clip_text"
 
         @Volatile
         var isRunning: Boolean = false
@@ -173,6 +175,11 @@ class NXLinkDaemonService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_SEND_CLIP) {
+            val direct = intent.getStringExtra(EXTRA_CLIP_TEXT)
+            if (!direct.isNullOrEmpty()) sendClipText(direct) else sendCurrentClipboard()
+            return START_STICKY
+        }
         if (intent?.action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
@@ -194,6 +201,28 @@ class NXLinkDaemonService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun sendClipText(text: String) {
+        if (text.isEmpty()) return
+        if (::client.isInitialized) {
+            recordClip("手机", text)
+            scope.launch { client.sendText(text) }
+            notify(DaemonState.state.value.label)
+        }
+    }
+
+    private fun sendCurrentClipboard() {
+        val manager = getSystemService(android.content.ClipboardManager::class.java)
+        val clip = manager?.primaryClip
+        if (clip == null || clip.itemCount == 0) return
+        val text = clip.getItemAt(0).text?.toString() ?: return
+        if (text.isEmpty()) return
+        if (::client.isInitialized) {
+            recordClip("手机", text)
+            scope.launch { client.sendText(text) }
+            notify(DaemonState.state.value.label)
+        }
+    }
 
 
     private fun createChannel() {
