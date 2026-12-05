@@ -115,6 +115,78 @@ class ForegroundClipboardProvider(private val context: Context) : ClipboardProvi
 }
 
 
+class ShizukuClipboardProvider(private val context: Context) : ClipboardProvider {
+
+    override val backendLabel: String = "系统级（后台也能同步）"
+
+    private val clipboardManager: ClipboardManager =
+        context.getSystemService(ClipboardManager::class.java)
+    private val handler = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lock = Any()
+
+    private var lastAppliedSha: String? = null
+    private var lastSentSha: String? = null
+    private var probe: Process? = null
+    private var job: Job? = null
+
+    override fun start(onLocalText: (String) -> Unit) {
+        if (job != null) return
+        job = scope.launch {
+            while (isActive) {
+                runCatching { pump(onLocalText) }
+                delay(1200)
+            }
+        }
+    }
+
+    override fun stop() {
+        job?.cancel()
+        job = null
+        runCatching { probe?.destroy() }
+        probe = null
+    }
+
+    override fun applyRemoteText(text: String) {
+        val raw = text.toByteArray(Charsets.UTF_8)
+        if (raw.isEmpty() || raw.size > NXLinkProtocol.INLINE_TEXT_LIMIT) return
+        val sha = CryptoEngine.sha256Hex(raw)
+        synchronized(lock) { lastAppliedSha = sha }
+        handler.post {
+            runCatching { clipboardManager.setPrimaryClip(ClipData.newPlainText("NXLink", text)) }
+        }
+    }
+
+    private fun pump(onLocalText: (String) -> Unit) {
+        val command = arrayOf(
+            "/system/bin/app_process",
+            "-Djava.class.path=" + context.packageCodePath,
+            "/system/bin",
+            "--nice-name=nxlink_clip",
+            "com.nxlink.app.clipboard.ClipboardProbe"
+        )
+        val process = runCatching { Runtime.getRuntime().exec(command) }.getOrNull() ?: return
+        probe = process
+        process.inputStream.bufferedReader().forEachLine { line ->
+            if (line.startsWith("ERR")) return@forEachLine
+            val text = runCatching {
+                String(java.util.Base64.getDecoder().decode(line), Charsets.UTF_8)
+            }.getOrNull() ?: return@forEachLine
+            val raw = text.toByteArray(Charsets.UTF_8)
+            if (raw.isEmpty() || raw.size > NXLinkProtocol.INLINE_TEXT_LIMIT) return@forEachLine
+            val sha = CryptoEngine.sha256Hex(raw)
+            synchronized(lock) {
+                if (sha == lastAppliedSha) return@forEachLine
+                if (sha == lastSentSha) return@forEachLine
+                lastSentSha = sha
+            }
+            onLocalText(text)
+        }
+        runCatching { process.destroy() }
+        probe = null
+    }
+}
+
 object ShizukuBridge {
 
     const val REQUEST_CODE = 4242
@@ -127,100 +199,5 @@ object ShizukuBridge {
 
     fun requestPermission() {
         runCatching { Shizuku.requestPermission(REQUEST_CODE) }
-    }
-
-    fun readPrimaryText(context: Context): String? {
-        val service = clipboardService()
-        if (service == null) {
-            android.util.Log.w("NXLinkShizuku", "clipboardService=null authorized=" + isAuthorized() + " running=" + isRunning())
-            return null
-        }
-        val method = service.javaClass.methods.firstOrNull { it.name == "getPrimaryClip" } ?: return null
-        val args = method.parameterTypes.mapIndexed { index, type ->
-            when {
-                type == String::class.java -> if (index == 0) context.packageName else null
-                type == Int::class.javaPrimitiveType -> 0
-                type == Boolean::class.javaPrimitiveType -> false
-                else -> null
-            }
-        }.toTypedArray()
-        val clip = try {
-            method.invoke(service, *args) as? ClipData
-        } catch (t: Throwable) {
-            android.util.Log.e("NXLinkShizuku", "invoke " + method.name + " failed", t)
-            return null
-        }
-        if (clip == null) {
-            android.util.Log.w("NXLinkShizuku", "clip=null method=" + method.name + " params=" + method.parameterTypes.joinToString { it.simpleName })
-            return null
-        }
-        if (clip.itemCount == 0) return null
-        return clip.getItemAt(0).text?.toString()
-    }
-
-    private fun clipboardService(): Any? = runCatching {
-        val binder = SystemServiceHelper.getSystemService("clipboard") ?: return@runCatching null
-        val stub = Class.forName("android.content.IClipboard\$Stub")
-        stub.getMethod("asInterface", android.os.IBinder::class.java)
-            .invoke(null, ShizukuBinderWrapper(binder))
-    }.getOrNull()
-}
-
-class ShizukuClipboardProvider(private val context: Context) : ClipboardProvider {
-
-    override val backendLabel: String = "系统级（后台也能同步）"
-
-    private val clipboardManager: ClipboardManager =
-        context.getSystemService(ClipboardManager::class.java)
-    private val handler = Handler(Looper.getMainLooper())
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val lock = Any()
-
-    private var lastAppliedSha256: String? = null
-    private var lastSentSha256: String? = null
-    private var lastObservedSha256: String? = null
-    private var pollJob: Job? = null
-
-    override fun start(onLocalText: (String) -> Unit) {
-        if (pollJob != null) return
-        pollJob = scope.launch {
-            while (isActive) {
-                runCatching { poll(onLocalText) }
-                delay(NXLinkProtocol.CLIP_POLL_INTERVAL_MS)
-            }
-        }
-    }
-
-    override fun stop() {
-        pollJob?.cancel()
-        pollJob = null
-    }
-
-    override fun applyRemoteText(text: String) {
-        val raw = text.toByteArray(Charsets.UTF_8)
-        if (raw.isEmpty() || raw.size > NXLinkProtocol.INLINE_TEXT_LIMIT) return
-        val sha = CryptoEngine.sha256Hex(raw)
-        synchronized(lock) { lastAppliedSha256 = sha }
-        handler.post {
-            runCatching {
-                clipboardManager.setPrimaryClip(ClipData.newPlainText("NXLink", text))
-            }
-        }
-    }
-
-    private fun poll(onLocalText: (String) -> Unit) {
-        val text = ShizukuBridge.readPrimaryText(context) ?: return
-        val raw = text.toByteArray(Charsets.UTF_8)
-        if (raw.isEmpty() || raw.size > NXLinkProtocol.INLINE_TEXT_LIMIT) return
-        val sha = CryptoEngine.sha256Hex(raw)
-
-        synchronized(lock) {
-            if (sha == lastObservedSha256) return
-            lastObservedSha256 = sha
-            if (sha == lastAppliedSha256) return
-            if (sha == lastSentSha256) return
-            lastSentSha256 = sha
-        }
-        onLocalText(text)
     }
 }
