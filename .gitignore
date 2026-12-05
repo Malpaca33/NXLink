@@ -1,4 +1,11 @@
 .build/
 build/
-*.xcuserstate
 .DS_Store
+
+# Android
+NXLinkAndroid/.gradle/
+NXLinkAndroid/build/
+NXLinkAndroid/app/build/
+NXLinkAndroid/local.properties
+*.iml
+.idea/

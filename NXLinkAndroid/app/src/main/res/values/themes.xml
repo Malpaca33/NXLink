@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 纯 Compose 界面，主题只需一个无 ActionBar 的壳，避免额外引入 appcompat -->
+    <style name="Theme.NXLink" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FFF8FAFC</item>
+        <item name="android:statusBarColor">#FF0F172A</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>
