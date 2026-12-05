@@ -116,7 +116,7 @@ class NXLinkDaemonService : Service() {
 
         override fun onClipReceived(text: String) {
             clipboard.applyRemoteText(text)
-            recordClip("电脑发来", text)
+            recordClip("Mac", text)
             notify(DaemonState.state.value.label)
         }
 
@@ -155,7 +155,7 @@ class NXLinkDaemonService : Service() {
         )
 
         clipboard.start { text ->
-            recordClip("发到电脑", text)
+            recordClip("手机", text)
             notify(DaemonState.state.value.label)
             scope.launch { client.sendText(text) }
         }
