@@ -157,6 +157,14 @@ class ShizukuClipboardProvider(private val context: Context) : ClipboardProvider
         }
     }
 
+    private fun startProbe(command: Array<String>): Process? = runCatching {
+        val binder = Shizuku.getBinder()
+        val stub = Class.forName("moe.shizuku.server.IShizukuService\$Stub")
+        val service = stub.getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder)
+        val method = service?.javaClass?.methods?.firstOrNull { it.name == "newProcess" }
+        method?.invoke(service, command, null, null) as? Process
+    }.getOrNull()
+
     private fun pump(onLocalText: (String) -> Unit) {
         val command = arrayOf(
             "/system/bin/app_process",
@@ -165,7 +173,7 @@ class ShizukuClipboardProvider(private val context: Context) : ClipboardProvider
             "--nice-name=nxlink_clip",
             "com.nxlink.app.clipboard.ClipboardProbe"
         )
-        val process = runCatching { Runtime.getRuntime().exec(command) }.getOrNull() ?: return
+        val process = startProbe(command) ?: return
         probe = process
         process.inputStream.bufferedReader().forEachLine { line ->
             if (line.startsWith("ERR")) return@forEachLine
