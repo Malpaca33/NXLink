@@ -293,6 +293,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 // MARK: - 入口
 
+// LSUIElement 的空闲进程会被 App Nap / 自动终止挂起，导致 BLE 广播与剪贴板轮询停摆。
+// 持有常驻活动令牌，保证菜单栏守护进程持续工作（同时允许系统正常睡眠）。
+let daemonActivity = ProcessInfo.processInfo.beginActivity(
+    options: [
+        .userInitiatedAllowingIdleSystemSleep,
+        .automaticTerminationDisabled,
+        .suddenTerminationDisabled
+    ],
+    reason: "NXLink 需要常驻 BLE 广播并轮询系统剪贴板"
+)
+
 let application = NSApplication.shared
 let appDelegate = AppDelegate()
 application.delegate = appDelegate

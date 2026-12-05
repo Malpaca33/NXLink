@@ -74,6 +74,7 @@ NXLinkAndroid/
 
 1. **GATT 关闭拆掉 ACL，连带杀 L2CAP**：最初读完 PSM 就 `gatt.close()`，导致 L2CAP 建立后 0.65s 必断。改为「GATT 保持连接直到会话结束」，实测稳定。
 2. **ACTIVE 期间并发扫描**：WCN785x 在 L2CAP 会话建立后继续扫描会拆链路。改为「连接态不扫描」，远场判定由「L2CAP 断开 → STANDBY → 低占空比扫描」承担（协议允许）。
+3. **macOS App Nap 挂起守护进程**：用 `open` 启动（LaunchServices）后，空闲的 LSUIElement 进程被 App Nap 挂起，广播停摆、手机无法发现。已在 `main.swift` 持有 `ProcessInfo.beginActivity(...)` 常驻令牌，复测 `open` 启动后 6s 内重连成功。
 
 ## 五、已知限制（T3 处理）
 
