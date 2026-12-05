@@ -25,7 +25,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
-/** 全局 UI 状态（单例），Activity 与 Service 共享。 */
+data class RecentClip(val direction: String, val preview: String, val time: String)
+
 object DaemonState {
     val state = MutableStateFlow(BleProximityClient.LinkState.IDLE)
     val rssi = MutableStateFlow<Int?>(null)
@@ -33,6 +34,7 @@ object DaemonState {
     val lastSync = MutableStateFlow<String?>(null)
     val lastPreview = MutableStateFlow<String?>(null)
     val lastDirection = MutableStateFlow<String?>(null)
+    val recent = MutableStateFlow<List<RecentClip>>(emptyList())
     val logs = MutableStateFlow<List<String>>(emptyList())
     val backend = MutableStateFlow("未启动")
 
@@ -41,7 +43,6 @@ object DaemonState {
     }
 }
 
-/** 本地配置：MasterKey 与稳定 deviceId。 */
 object NXLinkPrefs {
 
     private const val FILE = "nxlink_prefs"
@@ -75,10 +76,6 @@ object NXLinkPrefs {
     fun deviceName(): String = "NX721J"
 }
 
-/**
- * 前台常驻服务（connectedDevice 类型）。
- * T3 会在这里把 ClipboardProvider 换成 Shizuku / LSPosed 后端，其余逻辑不变。
- */
 class NXLinkDaemonService : Service() {
 
     companion object {
@@ -106,7 +103,6 @@ class NXLinkDaemonService : Service() {
     private lateinit var client: BleProximityClient
     private lateinit var clipboard: ClipboardProvider
     private var started = false
-    private var lastClipPreview: String = "—"
 
     private val listener = object : BleProximityClient.Listener {
         override fun onStateChanged(state: BleProximityClient.LinkState) {
@@ -120,9 +116,7 @@ class NXLinkDaemonService : Service() {
 
         override fun onClipReceived(text: String) {
             clipboard.applyRemoteText(text)
-            lastClipPreview = previewOf(text)
-            val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-            DaemonState.lastSync.value = "$time 收到 ${text.length} 字符"
+            recordClip("电脑发来", text)
             notify(DaemonState.state.value.label)
         }
 
@@ -161,10 +155,7 @@ class NXLinkDaemonService : Service() {
         )
 
         clipboard.start { text ->
-            lastClipPreview = previewOf(text)
-            DaemonState.lastSync.value = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-            DaemonState.lastPreview.value = previewOf(text)
-            DaemonState.lastDirection.value = "发到电脑"
+            recordClip("发到电脑", text)
             notify(DaemonState.state.value.label)
             scope.launch { client.sendText(text) }
         }
@@ -198,7 +189,6 @@ class NXLinkDaemonService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    // MARK: - 通知
 
     private fun createChannel() {
         val channel = NotificationChannel(
@@ -226,22 +216,40 @@ class NXLinkDaemonService : Service() {
     }
 
     private fun buildNotification(stateText: String): Notification {
-        val direction = DaemonState.lastDirection.value
-        val body = if (direction != null) "上次同步：$direction · $lastClipPreview" else "还没有同步过内容"
-        val detail = "$body\n状态：$stateText"
+        val lines = DaemonState.recent.value
+        val body = if (lines.isEmpty()) {
+            "还没有同步过内容"
+        } else {
+            lines.joinToString("\n") { "${it.direction} · ${it.time}\n${it.preview}" }
+        }
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("NXLink · $stateText")
-            .setContentText(body)
-            .setStyle(Notification.BigTextStyle().bigText(detail))
+            .setContentText(body.substringBefore("\n"))
+            .setStyle(Notification.BigTextStyle().bigText(body))
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .build()
     }
 
+    private fun recordClip(direction: String, text: String) {
+        val entry = RecentClip(
+            direction = direction,
+            preview = previewOf(text),
+            time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        )
+        DaemonState.recent.value = (listOf(entry) + DaemonState.recent.value).take(3)
+        DaemonState.lastPreview.value = entry.preview
+        DaemonState.lastDirection.value = direction
+        DaemonState.lastSync.value = entry.time
+    }
+
     private fun previewOf(text: String): String {
-        val flat = text.replace("\n", " ").replace("\r", " ").trim()
-        return if (flat.length <= 32) flat else flat.take(32) + "…"
+        var flat = text.replace("\r", " ").replace("\n", " ")
+        flat = flat.replace(Regex("```+"), " ")
+        flat = flat.replace(Regex("[`*_#>~]+"), "")
+        flat = flat.replace(Regex("\\s+"), " ").trim()
+        return if (flat.length <= 26) flat else flat.take(26) + "…"
     }
 
     private fun notify(text: String) {

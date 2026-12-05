@@ -16,10 +16,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-/**
- * 剪贴板抽象层。T2 只提供前台实现；T3 会新增 Shizuku / LSPosed 后端，
- * 上层（服务）不得依赖具体实现。
- */
 interface ClipboardProvider {
     val backendLabel: String
     fun start(onLocalText: (String) -> Unit)
@@ -27,10 +23,6 @@ interface ClipboardProvider {
     fun applyRemoteText(text: String)
 }
 
-/**
- * 前台实现：350ms 轮询 changeCount 等价物（Android 无 changeCount，用内容哈希比对）。
- * 防回环铁律：远端写入前先落 lastAppliedSha256，随后再写系统剪贴板。
- */
 class ForegroundClipboardProvider(private val context: Context) : ClipboardProvider {
 
     override val backendLabel: String = "前台模式（仅 App 在前台时可读系统剪贴板）"
@@ -77,7 +69,6 @@ class ForegroundClipboardProvider(private val context: Context) : ClipboardProvi
         if (raw.isEmpty() || raw.size > NXLinkProtocol.INLINE_TEXT_LIMIT) return
         val sha = CryptoEngine.sha256Hex(raw)
 
-        // 先落防回环标记，再写系统 API（顺序不可颠倒）。
         synchronized(lock) { lastAppliedSha256 = sha }
 
         handler.post {
@@ -96,7 +87,6 @@ class ForegroundClipboardProvider(private val context: Context) : ClipboardProvi
         if (clip.itemCount == 0) return
         val item = clip.getItemAt(0)
 
-        // 只处理纯文本；图片 / 文件 URI 交给 T4 的高速流通道。
         if (item.text == null) return
         val text = item.text.toString()
         val raw = text.toByteArray(Charsets.UTF_8)
@@ -108,7 +98,6 @@ class ForegroundClipboardProvider(private val context: Context) : ClipboardProvi
 
         val sha = CryptoEngine.sha256Hex(raw)
         synchronized(lock) {
-            // 内容没变化就不重复处理（Android 无 changeCount，只能靠内容哈希去抖）
             if (sha == lastObservedSha256) return
             lastObservedSha256 = sha
             if (sha == lastAppliedSha256) {

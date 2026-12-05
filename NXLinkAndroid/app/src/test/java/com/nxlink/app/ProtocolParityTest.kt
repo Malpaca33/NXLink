@@ -17,12 +17,6 @@ import org.junit.Test
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
-/**
- * 协议层回归测试：全部离线跑，不依赖手机。
- *
- * 期望值由独立的 Python(hashlib/hmac + cryptography) 实现算出并固化，
- * 用来保证 Kotlin 侧与 macOS 侧、以及标准实现三者逐字节一致。
- */
 class ProtocolParityTest {
 
     private fun hex(text: String): ByteArray =
@@ -30,7 +24,6 @@ class ProtocolParityTest {
 
     private fun ByteArray.hex(): String = joinToString("") { "%02x".format(it) }
 
-    // MARK: - HKDF
 
     @Test
     fun hkdfMatchesIndependentVector() {
@@ -68,7 +61,6 @@ class ProtocolParityTest {
             output.copyOf(42).hex()
         )
 
-        // 同一参数走生产实现，必须与上面的参考实现一致（含 salt 顺序）
         val viaEngine = CryptoEngine.deriveSessionKey(
             masterKey = ByteArray(32) { 0x0b },
             macNonce = ByteArray(16) { 0x0b },
@@ -83,7 +75,6 @@ class ProtocolParityTest {
         return mac.doFinal(data)
     }
 
-    // MARK: - ChaCha20-Poly1305
 
     @Test
     fun chaChaDecryptsIndependentVector() {
@@ -111,11 +102,9 @@ class ProtocolParityTest {
             CryptoEngine.open(tampered, key)
             fail("篡改后必须抛错")
         } catch (expected: NXProtocolException) {
-            // 期望路径
         }
     }
 
-    // MARK: - 帧编解码
 
     @Test
     fun frameHeaderIsBigEndian() {
@@ -126,7 +115,6 @@ class ProtocolParityTest {
         assertEquals(0x58.toByte(), frame[1])
         assertEquals(NXLinkProtocol.VERSION, frame[2])
         assertEquals(FrameType.CLIP_INLINE.code, frame[3])
-        // 300 = 0x0000012C
         assertEquals(0x00.toByte(), frame[4])
         assertEquals(0x00.toByte(), frame[5])
         assertEquals(0x01.toByte(), frame[6])
@@ -175,7 +163,6 @@ class ProtocolParityTest {
         }
     }
 
-    // MARK: - JSON 字段契约
 
     @Test
     fun helloAuthEmitsNullNotMissingKey() {
@@ -202,7 +189,6 @@ class ProtocolParityTest {
         assertNotEquals(message.clipId, ClipInlineMessage.create("验证码 8848").clipId)
     }
 
-    // MARK: - STREAM_CHUNK 布局
 
     @Test
     fun streamChunkLayoutMatchesContract() {

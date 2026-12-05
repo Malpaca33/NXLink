@@ -10,8 +10,8 @@
 
 ## 入口
 
-- 桌面端代码：`/Users/mac/Projects/macOS本机工具箱/lainux/src/Sources/Lainux/NXLink/`
-- 手机端代码：`/Users/mac/Projects/NXLink/NXLinkAndroid/`
+- 桌面端代码：`Lainux/src/Sources/Lainux/NXLink/`
+- 手机端代码：`（项目目录）/NXLinkAndroid/`
 - 历史版本：`legacy/NXLinkMac_已并入Lainux/`（早期独立菜单栏 App，已停用）
 
 ## 文档

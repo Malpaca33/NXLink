@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 | :--- | :--- |
-| 工程路径 | `/Users/mac/Projects/NXLink/NXLinkAndroid` |
+| 工程路径 | `（项目目录）/NXLinkAndroid` |
 | 对应工单 | T2 · NX721J BLE 近场连接前台服务与前台剪贴板闭环 |
 | 契约基线 | T0 全局冻结协议契约 |
 | 构建环境 | JDK 17 (Temurin) · Gradle 8.9 · AGP 8.7.3 · Kotlin 2.0.21 · compileSdk 35 / minSdk 34 |
@@ -53,7 +53,7 @@ NXLinkAndroid/
 2. `adb install -r` 成功；`BLUETOOTH_SCAN/CONNECT`、`POST_NOTIFICATIONS` 已授予；前台服务通知常驻（id=1001）。
 3. 手机日志实测：
    ```text
-   命中近场阈值，开始读取 PSM 并建立 L2CAP：C8:89:F3:B5:AA:17
+   命中近场阈值，开始读取 PSM 并建立 L2CAP：XX:XX:XX:XX:XX:XX
    读到 PSM=192（大端 2 字节），GATT 保持连接以承托 L2CAP 的 ACL
    L2CAP 已连接，开始三步 HELLO_AUTH
    双向鉴别通过，进入 ACTIVE，开始剪贴板同步
@@ -85,7 +85,7 @@ NXLinkAndroid/
 ## 六、常用命令
 
 ```bash
-cd /Users/mac/Projects/NXLink/NXLinkAndroid
+cd NXLinkAndroid
 ./gradlew :app:assembleDebug
 ~/Library/Android/sdk/platform-tools/adb install -r app/build/outputs/apk/debug/app-debug.apk
 ~/Library/Android/sdk/platform-tools/adb logcat -s NXLinkService:V NXLinkBLE:V NXLinkClip:V

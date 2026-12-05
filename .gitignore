@@ -9,3 +9,4 @@ NXLinkAndroid/app/build/
 NXLinkAndroid/local.properties
 *.iml
 .idea/
+legacy/

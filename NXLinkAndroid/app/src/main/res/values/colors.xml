@@ -1,5 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 取自 Lainux 小黄怪兽图标底盘的品牌蓝 -->
-    <color name="ic_launcher_background">#FF1442BF</color>
+    <color name="ic_launcher_background">#FF061A66</color>
 </resources>

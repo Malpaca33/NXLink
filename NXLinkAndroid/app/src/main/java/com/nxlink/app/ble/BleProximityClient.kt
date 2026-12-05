@@ -48,14 +48,6 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.min
 
-/**
- * 近场 BLE 客户端：
- *   1. 硬件过滤扫描（ScanFilter = 7E400001），RSSI 指数移动平均；
- *   2. -65 / -75 dBm 滞回状态机（ACTIVE / STANDBY），远场连续 15s 才降级；
- *   3. 铁律：createInsecureL2capChannel 前必须先 stopScan，避免 WCN785x 射频抢占导致握手超时；
- *   4. L2CAP 就绪后跑三步 HELLO_AUTH，之后所有帧 ChaCha20-Poly1305 加密；
- *   5. 20s 心跳 / 60s 无入站超时断连；断连自动回 STANDBY 并按指数退避重连。
- */
 class BleProximityClient(
     private val context: Context,
     private val masterKey: ByteArray,
@@ -119,7 +111,6 @@ class BleProximityClient(
 
     val currentState: LinkState get() = state
 
-    // MARK: - 生命周期
 
     fun start() {
         if (running) return
@@ -166,7 +157,6 @@ class BleProximityClient(
         }
     }
 
-    // MARK: - 扫描
 
     @SuppressLint("MissingPermission")
     private fun beginScan(lowPower: Boolean) {
@@ -206,7 +196,6 @@ class BleProximityClient(
             return
         }
 
-        // 25s 内一个包都没收到，且仍用服务过滤，则临时切换为无过滤扫描（仍校验 scanRecord）。
         if (useServiceFilter && !sawScanResult) {
             scanFallbackJob?.cancel()
             scanFallbackJob = scope.launch {
@@ -238,7 +227,6 @@ class BleProximityClient(
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            // 无过滤回退时必须自行校验广播里是否带目标服务
             if (!useServiceFilter) {
                 val uuids = result.scanRecord?.serviceUuids
                 val matches = uuids?.any { it.uuid == NXLinkProtocol.SERVICE_UUID } == true
@@ -271,7 +259,6 @@ class BleProximityClient(
         val now = SystemClock.elapsedRealtime()
         when (state) {
             LinkState.SCANNING, LinkState.STANDBY -> {
-                // 已连接后重连的抖动保护：ACTIVE 掉线后必须重新满足 -65 才重连
                 if (smooth >= NXLinkProtocol.RSSI_ACTIVE_DBM && now >= nextConnectAtMs) {
                     startSession(result.device)
                 }
@@ -294,13 +281,11 @@ class BleProximityClient(
         }
     }
 
-    // MARK: - 会话
 
     @SuppressLint("MissingPermission")
     private fun startSession(device: BluetoothDevice) {
         if (sessionJob?.isActive == true) return
 
-        // 铁律：建 L2CAP 之前先停扫描
         stopScanInternal()
         setState(LinkState.CONNECTING)
         log("命中近场阈值，开始读取 PSM 并建立 L2CAP：${device.address}")
@@ -344,7 +329,6 @@ class BleProximityClient(
         gattHolder = gatt
         log("读到 PSM=$psm（大端 2 字节），GATT 保持连接以承托 L2CAP 的 ACL")
 
-        // GATT → L2CAP 切换留一点窗口，避免基带资源竞争
         delay(250)
 
         val channel = device.createInsecureL2capChannel(psm)
@@ -420,8 +404,6 @@ class BleProximityClient(
                     if (status == BluetoothGatt.GATT_SUCCESS && value.size == 2) {
                         val psm = ((value[0].toInt() and 0xFF) shl 8) or
                             (value[1].toInt() and 0xFF)
-                        // 关键：GATT 连接必须保持到 L2CAP 会话结束，否则 close() 会拆掉 ACL 链路，
-                        // 把刚建立的 L2CAP CoC 一起带走（实测 0.65s 后必断）。
                         continuation.resume(psm to g)
                     } else {
                         runCatching { g.disconnect(); g.close() }
@@ -529,8 +511,6 @@ class BleProximityClient(
                 setState(LinkState.ACTIVE)
                 listener.onPeerVerified(hello.deviceName.ifEmpty { hello.deviceId }, hello.deviceId)
                 log("双向鉴别通过，进入 ACTIVE，开始剪贴板同步")
-                // 注意：ACTIVE 期间不并发扫描。WCN785x 在 L2CAP 会话建立后继续扫描会抢占射频窗口
-                // 导致链路被拆，远场判定改由「L2CAP 断开 → STANDBY → 低占空比扫描」承担。
             }
 
             else -> log("忽略 HELLO step=${hello.step}")
@@ -556,7 +536,6 @@ class BleProximityClient(
         }
     }
 
-    // MARK: - 写入
 
     private suspend fun writeFrame(type: FrameType, plaintext: ByteArray): Boolean =
         writeMutex.withLock {
@@ -589,7 +568,6 @@ class BleProximityClient(
             }
         }
 
-    // MARK: - 关闭
 
     private fun closeSession(reason: String, next: LinkState) {
         log("关闭会话：$reason")
@@ -639,7 +617,6 @@ class BleProximityClient(
         listener.onLog(message)
     }
 
-    // MARK: - 蓝牙开关广播
 
     private val adapterReceiver = object : BroadcastReceiver() {
         override fun onReceive(receiverContext: Context?, intent: Intent?) {

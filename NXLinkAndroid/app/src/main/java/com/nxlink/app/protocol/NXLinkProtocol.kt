@@ -5,50 +5,38 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
 
-/**
- * T0 全局冻结协议契约（Android 侧唯一真源）。
- * 所有数值必须与 macOS 端 NXLinkProtocol.swift 逐字节一致，禁止单侧改动。
- */
 object NXLinkProtocol {
 
-    // 统一二进制帧
     const val MAGIC_0: Byte = 0x4E
     const val MAGIC_1: Byte = 0x58
     const val VERSION: Byte = 0x01
     const val HEADER_LENGTH = 8
     const val MAX_PAYLOAD = 300_000
 
-    // 剪贴板内联上限
     const val INLINE_TEXT_LIMIT = 32_768
 
-    // 密钥与 AEAD
     const val MASTER_KEY_BYTES = 32
     const val HANDSHAKE_NONCE_BYTES = 16
     const val SESSION_KEY_BYTES = 32
     const val AEAD_NONCE_BYTES = 12
-    const val AEAD_TAG_BYTES = 16
     const val AEAD_OVERHEAD = 28
     const val SESSION_INFO = "NXLink-v1-SessionKey"
     const val AUTH_PREFIX = "AUTH:"
 
-    // GATT / L2CAP
     const val SERVICE_UUID_STRING = "7E400001-B5A3-F393-E0A9-E50E24DCCA9E"
     const val PSM_UUID_STRING = "7E400002-B5A3-F393-E0A9-E50E24DCCA9E"
     val SERVICE_UUID: UUID = UUID.fromString(SERVICE_UUID_STRING)
     val PSM_UUID: UUID = UUID.fromString(PSM_UUID_STRING)
 
-    // RSSI 近场滞回
     const val RSSI_ACTIVE_DBM = -65
     const val RSSI_STANDBY_DBM = -75
     const val RSSI_SMOOTHING_ALPHA = 0.3f
     const val STANDBY_HOLD_MS = 15_000L
 
-    // 保活与轮询
     const val HEARTBEAT_INTERVAL_MS = 20_000L
     const val HEARTBEAT_TIMEOUT_MS = 60_000L
     const val CLIP_POLL_INTERVAL_MS = 350L
 
-    // 高速流（T4 预留）
     const val STREAM_CHUNK_HEADER = 24
     const val CHUNK_BODY_LIMIT = 262_144
 }
@@ -73,7 +61,6 @@ class NXProtocolException(message: String) : Exception(message)
 
 data class NXFrame(val type: FrameType, val payload: ByteArray)
 
-/** 帧编解码：magic(2) + version(1) + type(1) + payloadLen(4, 大端) + payload */
 object FrameCodec {
 
     fun encode(type: FrameType, payload: ByteArray): ByteArray {
@@ -95,10 +82,6 @@ object FrameCodec {
     }
 }
 
-/**
- * 流式帧解码器：处理 TCP/L2CAP 的粘包与半包。
- * 任何非法魔数 / 版本 / 帧型 / 超限长度都会抛 NXProtocolException，调用方必须立即断连。
- */
 class FrameDecoder {
 
     private var buffer = ByteArray(16 * 1024)
@@ -163,7 +146,6 @@ class FrameDecoder {
     }
 }
 
-// MARK: - JSON 载荷模型
 
 data class HelloAuthMessage(
     val step: Int,
@@ -396,7 +378,6 @@ data class StreamChunkSlice(
     val bytes: ByteArray
 )
 
-/** STREAM_CHUNK 明文布局：uuid(16) + fileIndex(4 BE) + chunkIndex(4 BE) + 切片 */
 object StreamChunkCodec {
 
     fun encode(transferId: String, fileIndex: Int, chunkIndex: Int, bytes: ByteArray): ByteArray {

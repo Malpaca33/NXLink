@@ -9,18 +9,6 @@ import javax.crypto.Mac
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-/**
- * 与 macOS 端 CryptoEngine.swift 逐字节对齐的密码学引擎。
- *
- * HKDF-SHA256：
- *   ikm  = masterKey(32)
- *   salt = macNonce(16) || androidNonce(16)
- *   info = "NXLink-v1-SessionKey"
- *   L    = 32
- *
- * ChaCha20-Poly1305 组合布局：[nonce(12)][ciphertext(N)][tag(16)]
- * 注意：JCE 的 doFinal 只产出 ciphertext||tag，因此发前手动前置 nonce，收后先切 12 字节。
- */
 object CryptoEngine {
 
     private const val HMAC_ALGORITHM = "HmacSHA256"
@@ -51,7 +39,6 @@ object CryptoEngine {
         return out.toString()
     }
 
-    // MARK: - RFC 5869 HKDF-SHA256（手写，标准库无内置）
 
     fun hkdfExtract(salt: ByteArray, ikm: ByteArray): ByteArray {
         val mac = Mac.getInstance(HMAC_ALGORITHM)
@@ -111,7 +98,6 @@ object CryptoEngine {
         )
     }
 
-    // MARK: - 双向鉴别 HMAC-SHA256("AUTH:" + peerDeviceId)
 
     fun authHmac(sessionKey: ByteArray, peerDeviceId: String): ByteArray {
         val mac = Mac.getInstance(HMAC_ALGORITHM)
@@ -139,7 +125,6 @@ object CryptoEngine {
         return diff == 0
     }
 
-    // MARK: - ChaCha20-Poly1305
 
     fun seal(plaintext: ByteArray, sessionKey: ByteArray): ByteArray {
         val nonce = randomBytes(NXLinkProtocol.AEAD_NONCE_BYTES)
@@ -190,7 +175,6 @@ object CryptoEngine {
         return open(frame.payload, sessionKey)
     }
 
-    // MARK: - Base64 便捷方法
 
     fun base64(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
 

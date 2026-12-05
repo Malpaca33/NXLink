@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 | :--- | :--- |
-| 工程路径 | `/Users/mac/Projects/NXLink/NXLinkMac` |
+| 工程路径 | `（项目目录）/NXLinkMac` |
 | 对应工单 | T1 · macOS 端 Swift 菜单栏守护进程与 BLE L2CAP 文本剪贴板闭环 |
 | 契约基线 | 《NXLink v1 双端近场剪贴板与跨网隔空投送工程规范书》T0 全局冻结协议契约 |
 | 本机环境 | macOS 15.8.2 (24H232) · Apple Swift 6.1.2 · Command Line Tools SDK |

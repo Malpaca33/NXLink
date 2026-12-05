@@ -7,10 +7,6 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 
-/**
- * debug 专用调试入口：adb shell am broadcast 写入系统剪贴板，
- * 用于在无人工操作时验证「手机 → Mac」方向的自动同步闭环。
- */
 class DebugClipboardReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {

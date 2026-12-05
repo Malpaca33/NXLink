@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,8 +33,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -51,33 +52,29 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nxlink.app.R
+import com.nxlink.app.ble.BleProximityClient.LinkState
 import com.nxlink.app.protocol.CryptoEngine
 import com.nxlink.app.service.DaemonState
 import com.nxlink.app.service.NXLinkDaemonService
 import com.nxlink.app.service.NXLinkPrefs
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
-private val BrandBlue = Color(0xFF1442BF)
-private val BrandYellow = Color(0xFFF5B700)
-private val PageBackground = Color(0xFFF5F7FB)
-private val InkPrimary = Color(0xFF1A2233)
-private val InkSecondary = Color(0xFF6B7488)
+private val BrandBlue = Color(0xFF0B2C86)
+private val PageBackground = Color(0xFFF4F6FB)
+private val InkPrimary = Color(0xFF161D2B)
+private val InkSecondary = Color(0xFF6E7789)
 private val OkGreen = Color(0xFF1FA463)
-private val WarnOrange = Color(0xFFE08800)
-private val SoftCard = Color(0xFFFFFFFF)
+private val WarnOrange = Color(0xFFB87400)
+private val CardWhite = Color.White
+private val SoftButton = Color(0xFFE8ECF4)
 
 class MainActivity : ComponentActivity() {
 
@@ -87,9 +84,8 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(
                 colorScheme = lightColorScheme(
                     primary = BrandBlue,
-                    secondary = BrandYellow,
                     background = PageBackground,
-                    surface = SoftCard
+                    surface = CardWhite
                 )
             ) {
                 HomeScreen()
@@ -101,20 +97,16 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun HomeScreen() {
     val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
-
-    val state by DaemonState.state.collectAsState()
-    val lastSync by DaemonState.lastSync.collectAsState()
-    val lastPreview by DaemonState.lastPreview.collectAsState()
-    val lastDirection by DaemonState.lastDirection.collectAsState()
-    val logs by DaemonState.logs.collectAsState()
-
-    var bluetoothOn by remember { mutableStateOf(false) }
-    var showPairing by remember { mutableStateOf(false) }
-    var temporaryMessage by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
-    val requiredPermissions = remember {
+    val state by DaemonState.state.collectAsState()
+    val recent by DaemonState.recent.collectAsState()
+
+    var bluetoothOn by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf<String?>(null) }
+
+    val permissions = remember {
         arrayOf(
             Manifest.permission.BLUETOOTH_SCAN,
             Manifest.permission.BLUETOOTH_CONNECT,
@@ -125,20 +117,18 @@ private fun HomeScreen() {
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { }
-
-    val enableBluetoothLauncher = rememberLauncherForActivityResult(
+    val bluetoothLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { }
 
-    LaunchedEffect(Unit) {
-        if (requiredPermissions.any {
-                context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
-            }
-        ) {
-            permissionLauncher.launch(requiredPermissions)
-        }
+    val missingPermission = permissions.any {
+        context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
     }
+    val hasCode = CryptoEngine.isMasterKeyValid(NXLinkPrefs.masterKeyB64(context) ?: "")
 
+    LaunchedEffect(Unit) {
+        if (missingPermission) permissionLauncher.launch(permissions)
+    }
     LaunchedEffect(Unit) {
         val manager = context.getSystemService(BluetoothManager::class.java)
         while (true) {
@@ -146,21 +136,29 @@ private fun HomeScreen() {
             delay(1000)
         }
     }
-
-    val missingPermission = requiredPermissions.any {
-        context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
+    LaunchedEffect(hasCode) {
+        if (!hasCode) showSettings = true
     }
-    val hasCode = CryptoEngine.isMasterKeyValid(NXLinkPrefs.masterKeyB64(context) ?: "")
+    LaunchedEffect(message) {
+        if (message != null) {
+            delay(2000)
+            message = null
+        }
+    }
 
-    // 面板只给一句"现在该做什么"，不暴露任何技术名词
-    val actionHint: String? = when {
-        missingPermission -> "需要你允许蓝牙和通知，应用才能工作"
-        !bluetoothOn -> "蓝牙关着，打开它才能连上电脑"
-        !hasCode -> "还差一步：把电脑上的配对码填进来"
-        state == com.nxlink.app.ble.BleProximityClient.LinkState.IDLE -> "点下面的按钮，开始和电脑同步"
-        state == com.nxlink.app.ble.BleProximityClient.LinkState.STANDBY -> "把手机拿近电脑一点，会自动连上"
-        state == com.nxlink.app.ble.BleProximityClient.LinkState.ERROR -> "先看看蓝牙开没开，再点下面的按钮重试"
-        else -> null
+    val primaryLabel = when {
+        missingPermission -> "去允许"
+        !bluetoothOn -> "打开蓝牙"
+        !hasCode -> "填写配对码"
+        NXLinkDaemonService.isRunning -> "暂停同步"
+        else -> "开启同步"
+    }
+    val caption = when {
+        missingPermission -> "还差一步：允许蓝牙和通知"
+        !bluetoothOn -> "还差一步：把蓝牙打开"
+        !hasCode -> "还差一步：填电脑上的配对码"
+        state == LinkState.ACTIVE -> "两边复制的内容会自动同步"
+        else -> state.hint
     }
 
     Column(
@@ -168,298 +166,177 @@ private fun HomeScreen() {
             .fillMaxSize()
             .statusBarsPadding()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+            .padding(horizontal = 18.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 品牌头图
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Image(
                 painter = painterResource(R.drawable.ic_launcher_foreground),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
-                    .size(56.dp)
+                    .size(40.dp)
                     .clip(CircleShape)
             )
-            Spacer(Modifier.size(12.dp))
-            Column {
-                Text(
-                    text = "NXLink",
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = InkPrimary
-                )
-                Text(
-                    text = "手机上复制，电脑上粘贴",
-                    fontSize = 13.sp,
-                    color = InkSecondary
-                )
+            Spacer(Modifier.width(10.dp))
+            Text("NXLink", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = InkPrimary)
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = { showSettings = true }) {
+                Text("设置", fontSize = 13.sp, color = InkSecondary)
             }
         }
 
-        // 状态大卡
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(20.dp),
-            colors = CardDefaults.cardColors(containerColor = SoftCard)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(10.dp)
-                            .clip(CircleShape)
-                            .background(statusColor(state))
-                    )
-                    Spacer(Modifier.size(10.dp))
-                    Text(
-                        text = state.label,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = InkPrimary
-                    )
-                }
-                Text(
-                    text = if (state == com.nxlink.app.ble.BleProximityClient.LinkState.ACTIVE) {
-                        "手机和电脑已经连上，两边复制都能自动同步"
-                    } else {
-                        state.hint
-                    },
-                    fontSize = 14.sp,
-                    color = InkSecondary
-                )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = when {
-                        lastPreview == null -> "还没有同步过内容"
-                        lastDirection == null -> "上次同步：${lastSync ?: "刚刚"}"
-                        else -> "上次同步：$lastDirection · $lastPreview"
-                    },
-                    fontSize = 13.sp,
-                    color = InkSecondary
-                )
-            }
-        }
-
-        // 行动提示卡：只在需要用户做事时出现
-        if (actionHint != null) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF7E0))
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "现在需要你做一件事",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = InkPrimary
-                    )
-                    Text(text = actionHint, fontSize = 14.sp, color = InkPrimary)
-                    Button(
-                        onClick = {
-                            when {
-                                missingPermission -> permissionLauncher.launch(requiredPermissions)
-                                !bluetoothOn -> runCatching {
-                                    enableBluetoothLauncher.launch(
-                                        Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
-                                    )
-                                }
-                                !hasCode -> showPairing = true
-                                else -> {
-                                    NXLinkDaemonService.start(context)
-                                    temporaryMessage = "正在连接，稍等几秒"
-                                }
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = when {
-                                missingPermission -> "去允许"
-                                !bluetoothOn -> "打开蓝牙"
-                                !hasCode -> "填写配对码"
-                                else -> "开始连接"
-                            }
-                        )
-                    }
-                }
-            }
-        }
-
-        // 主开关（有行动提示且未运行时，不重复出现第二个按钮）
-        if (actionHint == null || NXLinkDaemonService.isRunning) {
-        Button(
-            onClick = {
-                if (NXLinkDaemonService.isRunning) {
-                    NXLinkDaemonService.stop(context)
-                    temporaryMessage = "同步已暂停"
-                } else if (!hasCode) {
-                    showPairing = true
-                } else {
-                    NXLinkDaemonService.start(context)
-                    temporaryMessage = "正在连接，稍等几秒"
-                }
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(54.dp),
-            shape = RoundedCornerShape(16.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = if (NXLinkDaemonService.isRunning) Color(0xFFE9EDF5) else BrandBlue,
-                contentColor = if (NXLinkDaemonService.isRunning) InkPrimary else Color.White
-            )
-        ) {
-            Text(
-                text = if (NXLinkDaemonService.isRunning) "暂停同步" else "开启同步",
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-        }
-        }
-
-        // 使用说明（人话）
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = SoftCard)
+            colors = CardDefaults.cardColors(containerColor = CardWhite)
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("怎么用", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = InkPrimary)
-                Text("1. 打开这个页面，让手机和电脑靠近", fontSize = 13.sp, color = InkSecondary)
-                Text("2. 在任意应用里复制文字，电脑上直接粘贴", fontSize = 13.sp, color = InkSecondary)
-                Text("3. 电脑上复制，回到手机粘贴即可", fontSize = 13.sp, color = InkSecondary)
-                Text(
-                    "手机锁屏或切到别的应用时，同步会暂停——这是系统的规定，不是坏了。",
-                    fontSize = 12.sp,
-                    color = WarnOrange
-                )
-            }
-        }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(statusColor(state))
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = state.label,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = InkPrimary
+                    )
+                }
+                Text(caption, fontSize = 13.sp, color = InkSecondary)
 
-        // 更多设置（默认收起，避免术语干扰）
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            OutlinedButton(
-                onClick = { showPairing = true },
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(14.dp)
-            ) {
-                Text(if (hasCode) "配对码" else "填配对码")
-            }
-            OutlinedButton(
-                onClick = {
-                    NXLinkDaemonService.stop(context)
-                    temporaryMessage = "正在重新连接…"
-                    scope.launch {
-                        delay(350)
-                        NXLinkDaemonService.start(context)
+                if (recent.isNotEmpty()) {
+                    HorizontalDivider(color = Color(0xFFEFF1F6))
+                    recent.take(3).forEach { clip ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = clip.direction,
+                                fontSize = 12.sp,
+                                color = InkSecondary,
+                                modifier = Modifier.width(64.dp)
+                            )
+                            Text(
+                                text = clip.preview,
+                                fontSize = 13.sp,
+                                color = InkPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(clip.time, fontSize = 12.sp, color = InkSecondary)
+                        }
                     }
-                },
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(14.dp),
-                enabled = NXLinkDaemonService.isRunning
-            ) {
-                Text("重连")
+                }
             }
         }
 
-        temporaryMessage?.let {
-            Text(
-                text = it,
-                fontSize = 12.sp,
-                color = OkGreen,
-                modifier = Modifier.padding(horizontal = 4.dp)
+        Button(
+            onClick = {
+                when {
+                    missingPermission -> permissionLauncher.launch(permissions)
+                    !bluetoothOn -> runCatching {
+                        bluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                    }
+                    !hasCode -> showSettings = true
+                    NXLinkDaemonService.isRunning -> {
+                        NXLinkDaemonService.stop(context)
+                        message = "已暂停"
+                    }
+                    else -> {
+                        NXLinkDaemonService.start(context)
+                        message = "正在连接"
+                    }
+                }
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp),
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (NXLinkDaemonService.isRunning) SoftButton else BrandBlue,
+                contentColor = if (NXLinkDaemonService.isRunning) InkPrimary else Color.White
             )
+        ) {
+            Text(primaryLabel, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         }
 
-        Text(
-            text = "不经过网络 · 只在你的两台设备之间传输",
-            fontSize = 11.sp,
-            color = InkSecondary,
-            modifier = Modifier.padding(bottom = 8.dp)
-        )
+        message?.let {
+            Text(it, fontSize = 12.sp, color = OkGreen, modifier = Modifier.padding(start = 4.dp))
+        }
     }
 
-    if (showPairing) {
-        PairingDialog(
-            context = context,
-            hasCode = hasCode,
-            clipboard = clipboard,
-            onDismiss = { showPairing = false },
-            onSaved = {
-                showPairing = false
-                temporaryMessage = "配对码已保存"
+    if (showSettings) {
+        SettingsDialog(
+            onDismiss = { showSettings = false },
+            onReconnect = {
+                NXLinkDaemonService.stop(context)
+                scope.launch {
+                    delay(300)
+                    NXLinkDaemonService.start(context)
+                }
+                showSettings = false
+                message = "正在重连"
             }
         )
     }
 }
 
 @Composable
-private fun PairingDialog(
-    context: android.content.Context,
-    hasCode: Boolean,
-    clipboard: androidx.compose.ui.platform.ClipboardManager,
-    onDismiss: () -> Unit,
-    onSaved: () -> Unit
-) {
-    var code by remember {
-        mutableStateOf(NXLinkPrefs.masterKeyB64(context) ?: "")
-    }
+private fun SettingsDialog(onDismiss: () -> Unit, onReconnect: () -> Unit) {
+    val context = LocalContext.current
+    var code by remember { mutableStateOf(NXLinkPrefs.masterKeyB64(context) ?: "") }
     var feedback by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (hasCode) "配对码" else "填一下配对码") },
+        title = { Text("设置") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    "在电脑上打开 Lainux 的菜单，点「复制配对码」，再粘贴到这里。只需要做一次。",
-                    fontSize = 13.sp,
-                    color = InkSecondary
-                )
+                Text("配对码", fontSize = 13.sp, color = InkSecondary)
                 OutlinedTextField(
                     value = code,
                     onValueChange = { code = it },
-                    label = { Text("配对码") },
                     modifier = Modifier.fillMaxWidth(),
                     maxLines = 3,
                     shape = RoundedCornerShape(12.dp)
                 )
-                feedback?.let {
-                    Text(it, fontSize = 12.sp, color = if (it.contains("已保存")) OkGreen else WarnOrange)
-                }
+                Text(
+                    "在电脑的 Lainux 菜单里点「复制配对码」，粘贴到这里，只需一次。",
+                    fontSize = 12.sp,
+                    color = InkSecondary
+                )
+                feedback?.let { Text(it, fontSize = 12.sp, color = WarnOrange) }
                 TextButton(
                     onClick = {
-                        val pasted = clipboard.getText()?.text?.trim().orEmpty()
-                        if (pasted.isNotEmpty()) {
-                            code = pasted
-                            feedback = "已从剪贴板粘贴"
-                        } else {
-                            feedback = "剪贴板里没有内容"
+                        if (NXLinkDaemonService.isRunning) {
+                            NXLinkDaemonService.stop(context)
                         }
+                        code = ""
+                        feedback = "已清空，请重新粘贴"
                     }
-                ) {
-                    Text("从剪贴板粘贴")
-                }
+                ) { Text("清空配对码", fontSize = 12.sp) }
+                Text(
+                    "重新连接",
+                    fontSize = 13.sp,
+                    color = BrandBlue,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
             }
         },
         confirmButton = {
@@ -467,29 +344,24 @@ private fun PairingDialog(
                 onClick = {
                     val trimmed = code.trim()
                     if (!CryptoEngine.isMasterKeyValid(trimmed)) {
-                        feedback = "这串配对码不完整，请重新复制"
+                        feedback = "这串配对码不完整"
                     } else {
                         NXLinkPrefs.saveMasterKey(context, trimmed)
-                        onSaved()
+                        onDismiss()
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = BrandBlue)
-            ) {
-                Text("保存")
-            }
+            ) { Text("保存") }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(onClick = onDismiss) { Text("关闭") }
         }
     )
 }
 
-private fun statusColor(state: com.nxlink.app.ble.BleProximityClient.LinkState): Color =
-    when (state) {
-        com.nxlink.app.ble.BleProximityClient.LinkState.ACTIVE -> OkGreen
-        com.nxlink.app.ble.BleProximityClient.LinkState.SCANNING,
-        com.nxlink.app.ble.BleProximityClient.LinkState.CONNECTING,
-        com.nxlink.app.ble.BleProximityClient.LinkState.HANDSHAKING -> BrandYellow
-        com.nxlink.app.ble.BleProximityClient.LinkState.ERROR -> WarnOrange
-        else -> Color(0xFFB9C0CE)
-    }
+private fun statusColor(state: LinkState): Color = when (state) {
+    LinkState.ACTIVE -> OkGreen
+    LinkState.SCANNING, LinkState.CONNECTING, LinkState.HANDSHAKING -> Color(0xFFE0A000)
+    LinkState.ERROR -> WarnOrange
+    else -> Color(0xFFB9C0CE)
+}
