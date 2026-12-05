@@ -72,14 +72,14 @@ class BleProximityClient(
         fun onLog(message: String)
     }
 
-    enum class LinkState(val label: String) {
-        IDLE("未启动"),
-        SCANNING("扫描中"),
-        CONNECTING("建立 L2CAP"),
-        HANDSHAKING("三步握手中"),
-        ACTIVE("近场激活 ACTIVE"),
-        STANDBY("远场休眠 STANDBY"),
-        ERROR("异常")
+    enum class LinkState(val label: String, val hint: String) {
+        IDLE("还没开启", "点下面的按钮开始"),
+        SCANNING("正在找你的电脑…", "把手机放到电脑旁边，等几秒"),
+        CONNECTING("正在连接…", "马上就好"),
+        HANDSHAKING("正在核对身份…", "第一次连接会慢一点"),
+        ACTIVE("已连上，就在旁边", "两边复制的内容会自动同步"),
+        STANDBY("手机离得有点远", "拿近一点，会自动重新连上"),
+        ERROR("连接出了点问题", "看看蓝牙开没开，再试一次")
     }
 
     private companion object {
