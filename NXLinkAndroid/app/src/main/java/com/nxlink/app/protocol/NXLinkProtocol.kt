@@ -1,20 +1,18 @@
 package com.nxlink.app.protocol
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
 
 object NXLinkProtocol {
-
     const val MAGIC_0: Byte = 0x4E
     const val MAGIC_1: Byte = 0x58
     const val VERSION: Byte = 0x01
     const val HEADER_LENGTH = 8
     const val MAX_PAYLOAD = 300_000
-
     const val INLINE_TEXT_LIMIT = 32_768
-
     const val MASTER_KEY_BYTES = 32
     const val HANDSHAKE_NONCE_BYTES = 16
     const val SESSION_KEY_BYTES = 32
@@ -24,21 +22,13 @@ object NXLinkProtocol {
     const val SESSION_INFO_PFS = "NXLink-v2-PFS-SessionKey"
     const val X25519_KEY_BYTES = 32
     const val AUTH_PREFIX = "AUTH:"
-
     const val SERVICE_UUID_STRING = "7E400001-B5A3-F393-E0A9-E50E24DCCA9E"
     const val PSM_UUID_STRING = "7E400002-B5A3-F393-E0A9-E50E24DCCA9E"
     val SERVICE_UUID: UUID = UUID.fromString(SERVICE_UUID_STRING)
     val PSM_UUID: UUID = UUID.fromString(PSM_UUID_STRING)
-
-    const val RSSI_ACTIVE_DBM = -65
-    const val RSSI_STANDBY_DBM = -75
-    const val RSSI_SMOOTHING_ALPHA = 0.3f
-    const val STANDBY_HOLD_MS = 15_000L
-
     const val HEARTBEAT_INTERVAL_MS = 20_000L
     const val HEARTBEAT_TIMEOUT_MS = 60_000L
     const val CLIP_POLL_INTERVAL_MS = 350L
-
     const val STREAM_CHUNK_HEADER = 24
     const val CHUNK_BODY_LIMIT = 262_144
 }
@@ -50,10 +40,10 @@ enum class FrameType(val code: Byte) {
     TRANSFER_DECISION(0x04),
     STREAM_CHUNK(0x05),
     STREAM_ACK(0x06),
-    PING_PONG(0x07);
+    PING_PONG(0x07),
+    TRANSFER_UPGRADE(0x08);
 
     val isEncrypted: Boolean get() = this != HELLO_AUTH
-
     companion object {
         fun of(code: Byte): FrameType? = entries.firstOrNull { it.code == code }
     }
@@ -64,90 +54,62 @@ class NXProtocolException(message: String) : Exception(message)
 data class NXFrame(val type: FrameType, val payload: ByteArray)
 
 object FrameCodec {
-
     fun encode(type: FrameType, payload: ByteArray): ByteArray {
-        require(payload.size <= NXLinkProtocol.MAX_PAYLOAD) {
-            "载荷 ${payload.size} 超过 ${NXLinkProtocol.MAX_PAYLOAD}"
-        }
-        val header = ByteBuffer.allocate(NXLinkProtocol.HEADER_LENGTH)
-            .order(ByteOrder.BIG_ENDIAN)
-        header.put(NXLinkProtocol.MAGIC_0)
-        header.put(NXLinkProtocol.MAGIC_1)
-        header.put(NXLinkProtocol.VERSION)
-        header.put(type.code)
-        header.putInt(payload.size)
-
+        require(payload.size <= NXLinkProtocol.MAX_PAYLOAD) { "载荷 ${payload.size} 超限" }
         val out = ByteArray(NXLinkProtocol.HEADER_LENGTH + payload.size)
-        System.arraycopy(header.array(), 0, out, 0, NXLinkProtocol.HEADER_LENGTH)
+        ByteBuffer.wrap(out, 0, NXLinkProtocol.HEADER_LENGTH).order(ByteOrder.BIG_ENDIAN).apply {
+            put(NXLinkProtocol.MAGIC_0); put(NXLinkProtocol.MAGIC_1); put(NXLinkProtocol.VERSION); put(type.code); putInt(payload.size)
+        }
         System.arraycopy(payload, 0, out, NXLinkProtocol.HEADER_LENGTH, payload.size)
         return out
     }
 }
 
 class FrameDecoder {
-
     private var buffer = ByteArray(16 * 1024)
     private var start = 0
     private var end = 0
-
     val bufferedBytes: Int get() = end - start
 
     fun append(chunk: ByteArray, offset: Int = 0, length: Int = chunk.size): List<NXFrame> {
         if (length <= 0) return emptyList()
-        ensureCapacity(length)
+        if (end + length > buffer.size) {
+            var n = buffer.size
+            while (n < end + length) n *= 2
+            buffer = buffer.copyOf(n)
+        }
         System.arraycopy(chunk, offset, buffer, end, length)
         end += length
 
         val frames = ArrayList<NXFrame>()
         while (end - start >= NXLinkProtocol.HEADER_LENGTH) {
-            if (buffer[start] != NXLinkProtocol.MAGIC_0 || buffer[start + 1] != NXLinkProtocol.MAGIC_1) {
-                throw NXProtocolException("非法魔数，立即断连")
-            }
-            if (buffer[start + 2] != NXLinkProtocol.VERSION) {
-                throw NXProtocolException("不支持的协议版本 ${buffer[start + 2]}")
-            }
-            val type = FrameType.of(buffer[start + 3])
-                ?: throw NXProtocolException("未知帧类型 ${buffer[start + 3]}")
-
-            val payloadLen = ((buffer[start + 4].toInt() and 0xFF) shl 24) or
-                ((buffer[start + 5].toInt() and 0xFF) shl 16) or
-                ((buffer[start + 6].toInt() and 0xFF) shl 8) or
-                (buffer[start + 7].toInt() and 0xFF)
-
-            if (payloadLen < 0 || payloadLen > NXLinkProtocol.MAX_PAYLOAD) {
-                throw NXProtocolException("载荷长度 $payloadLen 超限")
-            }
-
-            val frameLength = NXLinkProtocol.HEADER_LENGTH + payloadLen
-            if (end - start < frameLength) break
-
-            val payload = buffer.copyOfRange(start + NXLinkProtocol.HEADER_LENGTH, start + frameLength)
-            frames.add(NXFrame(type, payload))
-            start += frameLength
+            if (buffer[start] != NXLinkProtocol.MAGIC_0 || buffer[start + 1] != NXLinkProtocol.MAGIC_1) throw NXProtocolException("非法魔数")
+            if (buffer[start + 2] != NXLinkProtocol.VERSION) throw NXProtocolException("不支持的版本 ${buffer[start + 2]}")
+            val type = FrameType.of(buffer[start + 3]) ?: throw NXProtocolException("未知帧类型 ${buffer[start + 3]}")
+            val len = ((buffer[start + 4].toInt() and 0xFF) shl 24) or ((buffer[start + 5].toInt() and 0xFF) shl 16) or
+                ((buffer[start + 6].toInt() and 0xFF) shl 8) or (buffer[start + 7].toInt() and 0xFF)
+            if (len < 0 || len > NXLinkProtocol.MAX_PAYLOAD) throw NXProtocolException("载荷长度 $len 超限")
+            val frameLen = NXLinkProtocol.HEADER_LENGTH + len
+            if (end - start < frameLen) break
+            frames.add(NXFrame(type, buffer.copyOfRange(start + NXLinkProtocol.HEADER_LENGTH, start + frameLen)))
+            start += frameLen
         }
-
         if (start > 0) {
-            val remaining = end - start
-            if (remaining > 0) System.arraycopy(buffer, start, buffer, 0, remaining)
-            start = 0
-            end = remaining
+            val rem = end - start
+            if (rem > 0) System.arraycopy(buffer, start, buffer, 0, rem)
+            start = 0; end = rem
         }
         return frames
     }
 
-    fun reset() {
-        start = 0
-        end = 0
-    }
-
-    private fun ensureCapacity(extra: Int) {
-        if (end + extra <= buffer.size) return
-        var newSize = buffer.size
-        while (newSize < end + extra) newSize *= 2
-        buffer = buffer.copyOf(newSize)
-    }
+    fun reset() { start = 0; end = 0 }
 }
 
+private fun JSONObject.optNullableString(key: String): String? =
+    if (!has(key) || isNull(key)) null else getString(key)
+
+private fun JSONArray?.toStringList(): List<String> =
+    if (this == null) emptyList() else (0 until length()).map { optString(it, "") }
 
 data class HelloAuthMessage(
     val step: Int,
@@ -158,129 +120,51 @@ data class HelloAuthMessage(
     val authHmacB64: String?,
     val ephemeralPubB64: String? = null
 ) {
-
-    fun toJsonBytes(): ByteArray {
-        val json = JSONObject()
-        json.put("step", step)
-        json.put("role", role)
-        json.put("deviceId", deviceId)
-        json.put("deviceName", deviceName)
-        json.put("nonceB64", nonceB64 ?: JSONObject.NULL)
-        json.put("authHmacB64", authHmacB64 ?: JSONObject.NULL)
-        if (ephemeralPubB64 != null) {
-            json.put("ephemeralPubB64", ephemeralPubB64)
-        }
-        return json.toString().toByteArray(Charsets.UTF_8)
-    }
+    fun toJsonBytes(): ByteArray = JSONObject().apply {
+        put("step", step); put("role", role); put("deviceId", deviceId); put("deviceName", deviceName)
+        put("nonceB64", nonceB64 ?: JSONObject.NULL); put("authHmacB64", authHmacB64 ?: JSONObject.NULL)
+        if (ephemeralPubB64 != null) put("ephemeralPubB64", ephemeralPubB64)
+    }.toString().toByteArray(Charsets.UTF_8)
 
     companion object {
-        fun parse(bytes: ByteArray): HelloAuthMessage {
-            val json = JSONObject(String(bytes, Charsets.UTF_8))
-            return HelloAuthMessage(
-                step = json.getInt("step"),
-                role = json.optString("role", "android"),
-                deviceId = json.optString("deviceId", ""),
-                deviceName = json.optString("deviceName", ""),
-                nonceB64 = if (!json.has("nonceB64") || json.isNull("nonceB64")) null else json.getString("nonceB64"),
-                authHmacB64 = if (!json.has("authHmacB64") || json.isNull("authHmacB64")) null else json.getString("authHmacB64"),
-                ephemeralPubB64 = if (!json.has("ephemeralPubB64") || json.isNull("ephemeralPubB64")) null else json.getString("ephemeralPubB64")
-            )
+        fun parse(bytes: ByteArray): HelloAuthMessage = JSONObject(String(bytes, Charsets.UTF_8)).run {
+            HelloAuthMessage(getInt("step"), optString("role", "android"), optString("deviceId", ""), optString("deviceName", ""), optNullableString("nonceB64"), optNullableString("authHmacB64"), optNullableString("ephemeralPubB64"))
         }
     }
 }
 
-data class ClipInlineMessage(
-    val clipId: String,
-    val mimeType: String,
-    val sha256Hex: String,
-    val timestampMs: Long,
-    val text: String
-) {
+data class ClipInlineMessage(val clipId: String, val mimeType: String, val sha256Hex: String, val timestampMs: Long, val text: String) {
+    fun toJsonBytes(): ByteArray = JSONObject().apply {
+        put("clipId", clipId); put("mimeType", mimeType); put("sha256Hex", sha256Hex); put("timestampMs", timestampMs); put("text", text)
+    }.toString().toByteArray(Charsets.UTF_8)
 
-    fun toJsonBytes(): ByteArray {
-        val json = JSONObject()
-        json.put("clipId", clipId)
-        json.put("mimeType", mimeType)
-        json.put("sha256Hex", sha256Hex)
-        json.put("timestampMs", timestampMs)
-        json.put("text", text)
-        return json.toString().toByteArray(Charsets.UTF_8)
-    }
-
-    fun verifyIntegrity(): Boolean =
-        CryptoEngine.sha256Hex(text.toByteArray(Charsets.UTF_8)) == sha256Hex
+    fun verifyIntegrity(): Boolean = CryptoEngine.sha256Hex(text.toByteArray(Charsets.UTF_8)) == sha256Hex
 
     companion object {
         fun create(text: String): ClipInlineMessage {
             val raw = text.toByteArray(Charsets.UTF_8)
-            require(raw.size <= NXLinkProtocol.INLINE_TEXT_LIMIT) {
-                "文本 ${raw.size} 字节超过内联上限"
-            }
-            return ClipInlineMessage(
-                clipId = UUID.randomUUID().toString(),
-                mimeType = "text/plain",
-                sha256Hex = CryptoEngine.sha256Hex(raw),
-                timestampMs = System.currentTimeMillis(),
-                text = text
-            )
+            require(raw.size <= NXLinkProtocol.INLINE_TEXT_LIMIT) { "文本超限" }
+            return ClipInlineMessage(UUID.randomUUID().toString(), "text/plain", CryptoEngine.sha256Hex(raw), System.currentTimeMillis(), text)
         }
-
-        fun parse(bytes: ByteArray): ClipInlineMessage {
-            val json = JSONObject(String(bytes, Charsets.UTF_8))
-            return ClipInlineMessage(
-                clipId = json.getString("clipId"),
-                mimeType = json.optString("mimeType", "text/plain"),
-                sha256Hex = json.getString("sha256Hex"),
-                timestampMs = json.optLong("timestampMs", 0L),
-                text = json.getString("text")
-            )
+        fun parse(bytes: ByteArray): ClipInlineMessage = JSONObject(String(bytes, Charsets.UTF_8)).run {
+            ClipInlineMessage(getString("clipId"), optString("mimeType", "text/plain"), getString("sha256Hex"), optLong("timestampMs", 0L), getString("text"))
         }
     }
 }
 
 data class PingPongMessage(val ping: Boolean, val ts: Long) {
-
-    fun toJsonBytes(): ByteArray {
-        val json = JSONObject()
-        json.put("ping", ping)
-        json.put("ts", ts)
-        return json.toString().toByteArray(Charsets.UTF_8)
-    }
-
+    fun toJsonBytes(): ByteArray = JSONObject().put("ping", ping).put("ts", ts).toString().toByteArray(Charsets.UTF_8)
     companion object {
-        fun parse(bytes: ByteArray): PingPongMessage {
-            val json = JSONObject(String(bytes, Charsets.UTF_8))
-            return PingPongMessage(
-                ping = json.optBoolean("ping", true),
-                ts = json.optLong("ts", 0L)
-            )
-        }
+        fun parse(bytes: ByteArray): PingPongMessage = JSONObject(String(bytes, Charsets.UTF_8)).run { PingPongMessage(optBoolean("ping", true), optLong("ts", 0L)) }
     }
 }
 
-data class TransferFileDescriptor(
-    val fileIndex: Int,
-    val fileName: String,
-    val mimeType: String,
-    val sizeBytes: Long,
-    val sha256Hex: String
-) {
+data class TransferFileDescriptor(val fileIndex: Int, val fileName: String, val mimeType: String, val sizeBytes: Long, val sha256Hex: String) {
     fun toJson(): JSONObject = JSONObject().apply {
-        put("fileIndex", fileIndex)
-        put("fileName", fileName)
-        put("mimeType", mimeType)
-        put("sizeBytes", sizeBytes)
-        put("sha256Hex", sha256Hex)
+        put("fileIndex", fileIndex); put("fileName", fileName); put("mimeType", mimeType); put("sizeBytes", sizeBytes); put("sha256Hex", sha256Hex)
     }
-
     companion object {
-        fun parse(json: JSONObject) = TransferFileDescriptor(
-            fileIndex = json.getInt("fileIndex"),
-            fileName = json.getString("fileName"),
-            mimeType = json.optString("mimeType", "application/octet-stream"),
-            sizeBytes = json.getLong("sizeBytes"),
-            sha256Hex = json.getString("sha256Hex")
-        )
+        fun parse(j: JSONObject) = TransferFileDescriptor(j.getInt("fileIndex"), j.getString("fileName"), j.optString("mimeType", "application/octet-stream"), j.getLong("sizeBytes"), j.getString("sha256Hex"))
     }
 }
 
@@ -293,147 +177,74 @@ data class TransferOfferMessage(
     val vpnIps: List<String>,
     val files: List<TransferFileDescriptor>
 ) {
-
-    fun toJsonBytes(): ByteArray {
-        val json = JSONObject()
-        json.put("transferId", transferId)
-        json.put("kind", kind)
-        json.put("autoAccept", autoAccept)
-        json.put("tcpPort", tcpPort)
-        json.put("lanIps", org.json.JSONArray(lanIps))
-        json.put("vpnIps", org.json.JSONArray(vpnIps))
-        json.put("files", org.json.JSONArray(files.map { it.toJson() }))
-        return json.toString().toByteArray(Charsets.UTF_8)
-    }
+    fun toJsonBytes(): ByteArray = JSONObject().apply {
+        put("transferId", transferId); put("kind", kind); put("autoAccept", autoAccept); put("tcpPort", tcpPort)
+        put("lanIps", JSONArray(lanIps)); put("vpnIps", JSONArray(vpnIps)); put("files", JSONArray(files.map { it.toJson() }))
+    }.toString().toByteArray(Charsets.UTF_8)
 
     companion object {
-        fun parse(bytes: ByteArray): TransferOfferMessage {
-            val json = JSONObject(String(bytes, Charsets.UTF_8))
-            val files = json.getJSONArray("files")
-            return TransferOfferMessage(
-                transferId = json.getString("transferId"),
-                kind = json.getString("kind"),
-                autoAccept = json.optBoolean("autoAccept", false),
-                tcpPort = json.getInt("tcpPort"),
-                lanIps = json.optJSONArray("lanIps").toStringList(),
-                vpnIps = json.optJSONArray("vpnIps").toStringList(),
-                files = (0 until files.length()).map { TransferFileDescriptor.parse(files.getJSONObject(it)) }
-            )
+        fun parse(bytes: ByteArray): TransferOfferMessage = JSONObject(String(bytes, Charsets.UTF_8)).run {
+            val arr = getJSONArray("files")
+            TransferOfferMessage(getString("transferId"), getString("kind"), optBoolean("autoAccept", false), getInt("tcpPort"), optJSONArray("lanIps").toStringList(), optJSONArray("vpnIps").toStringList(), (0 until arr.length()).map { TransferFileDescriptor.parse(arr.getJSONObject(it)) })
         }
     }
 }
 
-data class TransferDecisionMessage(
-    val transferId: String,
-    val accepted: Boolean,
-    val reason: String?
-) {
-
-    fun toJsonBytes(): ByteArray {
-        val json = JSONObject()
-        json.put("transferId", transferId)
-        json.put("accepted", accepted)
-        json.put("reason", reason ?: JSONObject.NULL)
-        return json.toString().toByteArray(Charsets.UTF_8)
-    }
-
+data class TransferDecisionMessage(val transferId: String, val accepted: Boolean, val reason: String?) {
+    fun toJsonBytes(): ByteArray = JSONObject().apply {
+        put("transferId", transferId); put("accepted", accepted); put("reason", reason ?: JSONObject.NULL)
+    }.toString().toByteArray(Charsets.UTF_8)
     companion object {
-        fun parse(bytes: ByteArray): TransferDecisionMessage {
-            val json = JSONObject(String(bytes, Charsets.UTF_8))
-            return TransferDecisionMessage(
-                transferId = json.getString("transferId"),
-                accepted = json.getBoolean("accepted"),
-                reason = if (!json.has("reason") || json.isNull("reason")) null else json.getString("reason")
-            )
+        fun parse(bytes: ByteArray): TransferDecisionMessage = JSONObject(String(bytes, Charsets.UTF_8)).run {
+            TransferDecisionMessage(getString("transferId"), getBoolean("accepted"), optNullableString("reason"))
         }
     }
 }
 
-data class StreamAckMessage(
-    val transferId: String,
-    val fileIndex: Int,
-    val verified: Boolean,
-    val error: String?
-) {
-
-    fun toJsonBytes(): ByteArray {
-        val json = JSONObject()
-        json.put("transferId", transferId)
-        json.put("fileIndex", fileIndex)
-        json.put("verified", verified)
-        json.put("error", error ?: JSONObject.NULL)
-        return json.toString().toByteArray(Charsets.UTF_8)
-    }
-
+data class TransferUpgradeMessage(val transferId: String, val tcpPort: Int, val lanIps: List<String>, val ack: Boolean) {
+    fun toJsonBytes(): ByteArray = JSONObject().apply {
+        put("transferId", transferId); put("tcpPort", tcpPort); put("lanIps", JSONArray(lanIps)); put("ack", ack)
+    }.toString().toByteArray(Charsets.UTF_8)
     companion object {
-        fun parse(bytes: ByteArray): StreamAckMessage {
-            val json = JSONObject(String(bytes, Charsets.UTF_8))
-            return StreamAckMessage(
-                transferId = json.getString("transferId"),
-                fileIndex = json.getInt("fileIndex"),
-                verified = json.getBoolean("verified"),
-                error = if (!json.has("error") || json.isNull("error")) null else json.getString("error")
-            )
+        fun parse(bytes: ByteArray): TransferUpgradeMessage = JSONObject(String(bytes, Charsets.UTF_8)).run {
+            TransferUpgradeMessage(getString("transferId"), optInt("tcpPort", 0), optJSONArray("lanIps").toStringList(), optBoolean("ack", false))
         }
     }
 }
 
-data class StreamChunkSlice(
-    val transferId: String,
-    val fileIndex: Int,
-    val chunkIndex: Int,
-    val bytes: ByteArray
-)
+data class StreamAckMessage(val transferId: String, val fileIndex: Int, val verified: Boolean, val error: String?) {
+    fun toJsonBytes(): ByteArray = JSONObject().apply {
+        put("transferId", transferId); put("fileIndex", fileIndex); put("verified", verified); put("error", error ?: JSONObject.NULL)
+    }.toString().toByteArray(Charsets.UTF_8)
+    companion object {
+        fun parse(bytes: ByteArray): StreamAckMessage = JSONObject(String(bytes, Charsets.UTF_8)).run {
+            StreamAckMessage(getString("transferId"), getInt("fileIndex"), getBoolean("verified"), optNullableString("error"))
+        }
+    }
+}
+
+data class StreamChunkSlice(val transferId: String, val fileIndex: Int, val chunkIndex: Int, val bytes: ByteArray)
 
 object StreamChunkCodec {
-
     fun encode(transferId: String, fileIndex: Int, chunkIndex: Int, bytes: ByteArray): ByteArray {
-        require(bytes.size <= NXLinkProtocol.CHUNK_BODY_LIMIT) {
-            "切片 ${bytes.size} 超过 ${NXLinkProtocol.CHUNK_BODY_LIMIT}"
-        }
+        require(bytes.size <= NXLinkProtocol.CHUNK_BODY_LIMIT) { "切片超限" }
         val out = ByteArray(NXLinkProtocol.STREAM_CHUNK_HEADER + bytes.size)
-        System.arraycopy(uuidBytes(transferId), 0, out, 0, 16)
-        ByteBuffer.wrap(out, 16, 8).order(ByteOrder.BIG_ENDIAN).use { bb ->
-            bb.putInt(fileIndex)
-            bb.putInt(chunkIndex)
+        val u = UUID.fromString(transferId)
+        ByteBuffer.wrap(out, 0, NXLinkProtocol.STREAM_CHUNK_HEADER).order(ByteOrder.BIG_ENDIAN).apply {
+            putLong(u.mostSignificantBits); putLong(u.leastSignificantBits); putInt(fileIndex); putInt(chunkIndex)
         }
         System.arraycopy(bytes, 0, out, NXLinkProtocol.STREAM_CHUNK_HEADER, bytes.size)
         return out
     }
 
     fun decode(payload: ByteArray): StreamChunkSlice {
-        if (payload.size < NXLinkProtocol.STREAM_CHUNK_HEADER) {
-            throw NXProtocolException("STREAM_CHUNK 明文不足 24 字节")
-        }
-        val bb = ByteBuffer.wrap(payload, 0, NXLinkProtocol.STREAM_CHUNK_HEADER)
-            .order(ByteOrder.BIG_ENDIAN)
-        val uuidBytes = ByteArray(16).also { bb.get(it) }
-        val fileIndex = bb.int
-        val chunkIndex = bb.int
+        if (payload.size < NXLinkProtocol.STREAM_CHUNK_HEADER) throw NXProtocolException("分片头不足")
+        val bb = ByteBuffer.wrap(payload, 0, NXLinkProtocol.STREAM_CHUNK_HEADER).order(ByteOrder.BIG_ENDIAN)
+        val id = UUID(bb.long, bb.long).toString()
+        val fi = bb.int
+        val ci = bb.int
         val body = payload.copyOfRange(NXLinkProtocol.STREAM_CHUNK_HEADER, payload.size)
-        if (body.size > NXLinkProtocol.CHUNK_BODY_LIMIT) {
-            throw NXProtocolException("STREAM_CHUNK 数据段 ${body.size} 超限")
-        }
-        return StreamChunkSlice(uuidString(uuidBytes), fileIndex, chunkIndex, body)
-    }
-
-    private fun uuidBytes(id: String): ByteArray {
-        val uuid = UUID.fromString(id)
-        return ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN).apply {
-            putLong(uuid.mostSignificantBits)
-            putLong(uuid.leastSignificantBits)
-        }.array()
-    }
-
-    private fun uuidString(bytes: ByteArray): String {
-        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
-        return UUID(bb.long, bb.long).toString()
+        if (body.size > NXLinkProtocol.CHUNK_BODY_LIMIT) throw NXProtocolException("分片超限")
+        return StreamChunkSlice(id, fi, ci, body)
     }
 }
-
-private fun org.json.JSONArray?.toStringList(): List<String> {
-    if (this == null) return emptyList()
-    return (0 until length()).map { optString(it, "") }
-}
-
-private inline fun <T> ByteBuffer.use(block: (ByteBuffer) -> T): T = block(this)

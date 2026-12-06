@@ -257,5 +257,21 @@ object CryptoEngine {
         return bytes.size == NXLinkProtocol.MASTER_KEY_BYTES
     }
 
+    fun extractPairingKey(raw: String): String? {
+        val trimmed = raw.trim()
+        if (isMasterKeyValid(trimmed)) return trimmed
+        if (trimmed.startsWith("nxlink://pair", ignoreCase = true)) {
+            val query = trimmed.substringAfter('?', "")
+            for (part in query.split('&')) {
+                val eq = part.indexOf('=')
+                if (eq > 0 && part.substring(0, eq) == "k") {
+                    val decoded = runCatching { java.net.URLDecoder.decode(part.substring(eq + 1), "UTF-8") }.getOrNull()?.trim()
+                    if (decoded != null && isMasterKeyValid(decoded)) return decoded
+                }
+            }
+        }
+        return null
+    }
+
     private val HEX_CHARS = "0123456789abcdef".toCharArray()
 }

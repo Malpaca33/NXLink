@@ -73,6 +73,7 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VideoFile
@@ -165,6 +166,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handlePairingIntent(intent)
         setContent {
             val dark = isSystemInDarkTheme()
             val palette = if (dark) DarkPalette else LightPalette
@@ -175,6 +177,21 @@ class MainActivity : ComponentActivity() {
                 HomeScreen(palette)
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handlePairingIntent(intent)
+    }
+
+    private fun handlePairingIntent(intent: Intent?) {
+        val raw = intent?.dataString ?: return
+        val key = CryptoEngine.extractPairingKey(raw) ?: return
+        NXLinkPrefs.saveMasterKey(this, key)
+        if (NXLinkDaemonService.isRunning) NXLinkDaemonService.stop(this)
+        NXLinkDaemonService.start(this)
+        android.widget.Toast.makeText(this, "扫码配对成功，正在连接 Mac", android.widget.Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -224,9 +241,28 @@ private fun HomeScreen(p: ApplePalette) {
             toast = if (uris.size == 1) "正在隔空投送到 Mac" else "正在批量投送 ${uris.size} 项到 Mac"
         }
     }
+    var hasCode by remember { mutableStateOf(CryptoEngine.isMasterKeyValid(NXLinkPrefs.masterKeyB64(context) ?: "")) }
+    val qrLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        val key = res.data?.getStringExtra(QrScannerActivity.EXTRA_PAIRING_KEY) ?: return@rememberLauncherForActivityResult
+        NXLinkPrefs.saveMasterKey(context, key)
+        hasCode = true
+        if (NXLinkDaemonService.isRunning) NXLinkDaemonService.stop(context)
+        NXLinkDaemonService.start(context)
+        toast = "扫码配对成功，正在连接 Mac"
+    }
+    val cameraPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) qrLauncher.launch(Intent(context, QrScannerActivity::class.java))
+        else toast = "需要相机权限才能扫码"
+    }
+    val openQrScanner: () -> Unit = {
+        if (context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            qrLauncher.launch(Intent(context, QrScannerActivity::class.java))
+        } else {
+            cameraPermLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
 
     val missingPermission = permissions.any { context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-    var hasCode by remember { mutableStateOf(CryptoEngine.isMasterKeyValid(NXLinkPrefs.masterKeyB64(context) ?: "")) }
 
     LaunchedEffect(Unit) {
         if (missingPermission) {
@@ -397,9 +433,10 @@ private fun HomeScreen(p: ApplePalette) {
                     }
                     if (needShizuku && needBattery) HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = p.divider)
                     if (needBattery) {
-                        ChecklistRow(Icons.Rounded.BatteryChargingFull, "加入电池白名单", "避免锁屏后系统休眠中断连接", "去设置", p) {
-                            @SuppressLint("BatteryLife")
-                            val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply { data = Uri.parse("package:${context.packageName}") }
+                        ChecklistRow(Icons.Rounded.BatteryChargingFull, "加入电池白名单", "在应用信息 → 电池中设为不受限制", "去设置", p) {
+                            val i = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.fromParts("package", context.packageName, null)
+                            }
                             runCatching { context.startActivity(i) }
                         }
                     }
@@ -454,7 +491,8 @@ private fun HomeScreen(p: ApplePalette) {
     }
 
     if (showSettings) {
-        SettingsBottomSheet(p, onDismiss = { showSettings = false }) {
+        SettingsBottomSheet(p, onScanQr = { showSettings = false; openQrScanner() }, onDismiss = { showSettings = false }) {
+            hasCode = true
             showSettings = false
             NXLinkDaemonService.stop(context)
             scope.launch { delay(350); NXLinkDaemonService.start(context) }
@@ -624,14 +662,28 @@ private fun ReceivedFileRow(file: ReceivedFileEntry, p: ApplePalette, onOpen: ()
 
 @Composable
 private fun RecentClipRow(clip: RecentClip, p: ApplePalette, onCopy: () -> Unit) {
+    val context = LocalContext.current
     val fromMac = clip.sourceTag == "Mac"
     val canCopy = !clip.isFile && !clip.fullText.isNullOrEmpty()
     var expanded by remember { mutableStateOf(false) }
     var justCopied by remember { mutableStateOf(false) }
     LaunchedEffect(justCopied) { if (justCopied) { delay(1500); justCopied = false } }
+    val thumbBitmap = remember(clip.thumbnailUri) {
+        clip.thumbnailUri?.let { uri ->
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = 8 })?.asImageBitmap()
+                }
+            }.getOrNull()
+        }
+    }
 
     Row(modifier = Modifier.fillMaxWidth().animateContentSize().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.Top) {
         Row(modifier = Modifier.weight(1f).clickable { expanded = !expanded }, verticalAlignment = Alignment.Top) {
+            if (thumbBitmap != null) {
+                Image(bitmap = thumbBitmap, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.size(36.dp).clip(RoundedCornerShape(8.dp)))
+                Spacer(Modifier.width(10.dp))
+            }
             Surface(
                 shape = RoundedCornerShape(7.dp),
                 color = if (fromMac) p.accent.copy(alpha = 0.14f) else p.green.copy(alpha = 0.14f),
@@ -671,7 +723,7 @@ private fun RecentClipRow(clip: RecentClip, p: ApplePalette, onCopy: () -> Unit)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SettingsBottomSheet(p: ApplePalette, onDismiss: () -> Unit, onSavedAndReconnect: () -> Unit) {
+private fun SettingsBottomSheet(p: ApplePalette, onScanQr: () -> Unit, onDismiss: () -> Unit, onSavedAndReconnect: () -> Unit) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var code by remember { mutableStateOf(NXLinkPrefs.masterKeyB64(context) ?: "") }
@@ -694,11 +746,22 @@ private fun SettingsBottomSheet(p: ApplePalette, onDismiss: () -> Unit, onSavedA
             HorizontalDivider(color = p.divider)
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onScanQr,
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(p.accent.copy(alpha = 0.12f), p.accent),
+                    elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
+                ) {
+                    Icon(Icons.Rounded.QrCodeScanner, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("扫码配对 Mac（也支持系统相机直接扫）", fontWeight = FontWeight.SemiBold)
+                }
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Mac 配对码（Keystore 加密存储）", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.inkPrimary, modifier = Modifier.weight(1f))
+                    Text("或手动粘贴 Mac 配对码", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.inkPrimary, modifier = Modifier.weight(1f))
                     TextButton(onClick = {
                         val pasted = context.getSystemService(ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.trim()
-                        if (!pasted.isNullOrEmpty()) { code = pasted; feedback = null }
+                        if (!pasted.isNullOrEmpty()) { code = CryptoEngine.extractPairingKey(pasted) ?: pasted; feedback = null }
                     }) {
                         Icon(Icons.Rounded.ContentCopy, null, tint = p.accent, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
