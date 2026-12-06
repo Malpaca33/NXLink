@@ -134,7 +134,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nxlink.app.R
 import com.nxlink.app.ble.BleProximityClient.LinkState
-import com.nxlink.app.clipboard.NXLinkAccessibilityService
 import com.nxlink.app.clipboard.ShizukuBridge
 import com.nxlink.app.protocol.CryptoEngine
 import com.nxlink.app.service.DaemonState
@@ -286,7 +285,6 @@ private fun HomeScreen(p: ApplePalette) {
     var bluetoothOn by remember { mutableStateOf(true) }
     var shizukuRunning by remember { mutableStateOf(false) }
     var shizukuAuthed by remember { mutableStateOf(false) }
-    var accessibilityEnabled by remember { mutableStateOf(false) }
     var showPairing by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var toast by remember { mutableStateOf<String?>(null) }
@@ -355,7 +353,6 @@ private fun HomeScreen(p: ApplePalette) {
             bluetoothOn = btManager?.adapter?.isEnabled == true
             shizukuRunning = ShizukuBridge.isRunning()
             shizukuAuthed = ShizukuBridge.isAuthorized()
-            accessibilityEnabled = NXLinkAccessibilityService.isEnabled(context)
             hasCode = CryptoEngine.isMasterKeyValid(NXLinkPrefs.masterKeyB64(context) ?: "")
             delay(1200)
         }
@@ -416,7 +413,7 @@ private fun HomeScreen(p: ApplePalette) {
 
             AppleCard(p, radius = 22.dp) {
                 Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    val bgReady = bgCapable || shizukuAuthed || accessibilityEnabled
+                    val bgReady = bgCapable || shizukuAuthed
                     Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         StatusPulseOrb(state, p)
                         AnimatedContent(
@@ -617,7 +614,6 @@ private fun HomeScreen(p: ApplePalette) {
     if (showSettings) {
         SettingsBottomSheet(
             p = p,
-            accessibilityEnabled = accessibilityEnabled,
             shizukuRunning = shizukuRunning,
             shizukuAuthed = shizukuAuthed,
             onToast = { toast = it },
@@ -990,7 +986,6 @@ private fun PairingBottomSheet(
 @Composable
 private fun SettingsBottomSheet(
     p: ApplePalette,
-    accessibilityEnabled: Boolean,
     shizukuRunning: Boolean,
     shizukuAuthed: Boolean,
     onToast: (String) -> Unit,
@@ -1023,29 +1018,41 @@ private fun SettingsBottomSheet(
 
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("后台剪贴板与保活", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.inkSecondary)
-                ChecklistRow(
-                    Icons.Rounded.Bolt,
-                    "后台自动同步（无障碍）",
-                    if (accessibilityEnabled) "已开启，在 QQ/微信等任意应用复制自动同步" else "开启一次重启有效，免 Shizuku 自动同步手机复制内容",
-                    if (accessibilityEnabled) "已开启" else "去开启",
-                    p
-                ) {
-                    if (accessibilityEnabled) {
-                        onToast("无障碍后台同步已开启")
-                    } else {
-                        NXLinkAccessibilityService.openSettings(context)
-                    }
-                }
-                if (shizukuRunning && !shizukuAuthed) {
-                    HorizontalDivider(color = p.divider)
+                if (shizukuAuthed) {
+                    ChecklistRow(
+                        Icons.Rounded.Bolt,
+                        "后台全自动同步（Shizuku）",
+                        "已授权，在任意应用复制自动同步到 Mac",
+                        "已开启",
+                        p
+                    ) { onToast("Shizuku 后台全自动同步运行中") }
+                } else if (shizukuRunning) {
                     ChecklistRow(
                         Icons.Rounded.Shield,
-                        "授权 Shizuku 静默同步",
-                        "检测到 Shizuku 正在运行，可直接授权免弹窗同步",
+                        "授权 Shizuku 后台全自动同步",
+                        "检测到 Shizuku 正在运行，授权后任意应用复制自动同步",
                         "授权",
                         p
+                    ) { ShizukuBridge.requestPermission() }
+                } else {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = p.cardSubtle.copy(alpha = 0.7f)
                     ) {
-                        ShizukuBridge.requestPermission()
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(Icons.Rounded.Bolt, null, tint = p.accent, modifier = Modifier.size(16.dp))
+                            Text(
+                                "免权限推送：选中文字点「发到 Mac」，或下拉通知栏 / 控制中心点「推送到 Mac」；启用 Shizuku 可自动后台同步",
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                                color = p.inkSecondary
+                            )
+                        }
                     }
                 }
             }
