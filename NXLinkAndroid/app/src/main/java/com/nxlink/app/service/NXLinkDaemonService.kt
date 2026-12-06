@@ -37,11 +37,19 @@ import java.util.Locale
 import java.util.UUID
 
 data class RecentClip(
-    val direction: String,
+    val sourceTag: String,
     val preview: String,
     val fullText: String?,
     val time: String,
     val isFile: Boolean = false
+)
+
+data class ReceivedFileEntry(
+    val fileName: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val savedUri: Uri?,
+    val time: String
 )
 
 object DaemonState {
@@ -52,6 +60,7 @@ object DaemonState {
     val lastPreview = MutableStateFlow<String?>(null)
     val lastDirection = MutableStateFlow<String?>(null)
     val recent = MutableStateFlow<List<RecentClip>>(emptyList())
+    val receivedFiles = MutableStateFlow<List<ReceivedFileEntry>>(emptyList())
     val logs = MutableStateFlow<List<String>>(emptyList())
     val backend = MutableStateFlow("未启动")
     val backgroundCapable = MutableStateFlow(false)
@@ -65,7 +74,6 @@ object DaemonState {
 object NXLinkPrefs {
 
     private const val FILE = "nxlink_prefs"
-    private const val KEY_MASTER = "master_key_b64"
     private const val KEY_DEVICE_ID = "device_id"
     private const val KEY_PAUSE_SCREEN_OFF = "pause_screen_off"
     private const val KEY_SKIP_SENSITIVE = "skip_sensitive"
@@ -73,14 +81,15 @@ object NXLinkPrefs {
     fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
-    fun masterKeyB64(context: Context): String? = prefs(context).getString(KEY_MASTER, null)
+    fun masterKeyB64(context: Context): String? =
+        SecureKeyStore.loadMasterKeyBase64(prefs(context))
 
     fun saveMasterKey(context: Context, base64: String) {
-        prefs(context).edit().putString(KEY_MASTER, base64.trim()).apply()
+        SecureKeyStore.saveMasterKeyBase64(prefs(context), base64)
     }
 
     fun clearMasterKey(context: Context) {
-        prefs(context).edit().remove(KEY_MASTER).apply()
+        SecureKeyStore.clearMasterKey(prefs(context))
     }
 
     fun masterKeyBytes(context: Context): ByteArray? {
@@ -192,7 +201,7 @@ class NXLinkDaemonService : Service() {
                 return
             }
             clipboard.applyRemoteText(text)
-            recordClip("来自 Mac", text, isFile = false)
+            recordClip("Mac", text, isFile = false)
             notifyDaemon(DaemonState.state.value.label)
         }
 
@@ -259,14 +268,18 @@ class NXLinkDaemonService : Service() {
                     }
                 }
             },
-            onFileReceived = { fileName, mimeType, savedUri, isClipImage ->
+            onFileReceived = { fileName, mimeType, sizeBytes, savedUri, isClipImage ->
+                val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+                val entry = ReceivedFileEntry(fileName, mimeType, sizeBytes, savedUri, time)
+                DaemonState.receivedFiles.value = (listOf(entry) + DaemonState.receivedFiles.value).take(8)
                 val label = if (isClipImage) "图片 · $fileName" else "文件 · $fileName"
-                recordClip("来自 Mac", label, isFile = true)
+                recordClip("Mac", label, isFile = true)
                 notifyDaemon(DaemonState.state.value.label)
                 notifyAirDropReceived(fileName, mimeType, savedUri, isClipImage)
             },
-            onFileSent = { title ->
-                recordClip("发到 Mac", "隔空投送 · $title", isFile = true)
+            onFileSent = { title, count ->
+                val label = if (count > 1) "批量隔空投送 · $title" else "隔空投送 · $title"
+                recordClip("手机", label, isFile = true)
                 notifyDaemon(DaemonState.state.value.label)
             }
         )
@@ -282,7 +295,7 @@ class NXLinkDaemonService : Service() {
         clipboard.start(
             onLocalText = { text ->
                 lastLocalCopyAtMs = System.currentTimeMillis()
-                recordClip("发到 Mac", text, isFile = false)
+                recordClip("手机", text, isFile = false)
                 notifyDaemon(DaemonState.state.value.label)
                 scope.launch { client.sendText(text) }
             },
@@ -347,7 +360,7 @@ class NXLinkDaemonService : Service() {
     private fun sendClipText(text: String) {
         if (text.isEmpty() || !::client.isInitialized) return
         lastLocalCopyAtMs = System.currentTimeMillis()
-        recordClip("发到 Mac", text, isFile = false)
+        recordClip("手机", text, isFile = false)
         scope.launch { client.sendText(text) }
         notifyDaemon(DaemonState.state.value.label)
     }
@@ -403,7 +416,7 @@ class NXLinkDaemonService : Service() {
         val body = if (lines.isEmpty()) {
             "$modeTag · 剪贴板与隔空投送就绪"
         } else {
-            lines.take(3).joinToString("\n") { "${it.direction} · ${it.time}  ${it.preview}" }
+            lines.take(3).joinToString("\n") { "${it.preview}【${it.sourceTag}·${it.time}】" }
         }
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("NXLink · $stateText")
@@ -431,7 +444,11 @@ class NXLinkDaemonService : Service() {
         } else null
 
         val title = if (isClipImage) "已收到 Mac 剪贴板图片" else "隔空投送已接收"
-        val sub = if (mimeType.startsWith("image/")) "$fileName · 已存入相册 NXLink" else "$fileName · 已存入下载/NXLink"
+        val sub = if (mimeType.startsWith("image/") || mimeType.startsWith("video/")) {
+            "$fileName · 已存入相册 DCIM/NXLink"
+        } else {
+            "$fileName · 已存入下载/NXLink"
+        }
         val notif = Notification.Builder(this, AIRDROP_CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(sub)
@@ -442,9 +459,9 @@ class NXLinkDaemonService : Service() {
         runCatching { notificationManager.notify(AIRDROP_NOTIFY_BASE + (airdropNotifySeq++ % 20), notif) }
     }
 
-    private fun recordClip(direction: String, text: String, isFile: Boolean) {
+    private fun recordClip(sourceTag: String, text: String, isFile: Boolean) {
         val entry = RecentClip(
-            direction = direction,
+            sourceTag = sourceTag,
             preview = previewOf(text),
             fullText = if (isFile) null else text,
             time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date()),
@@ -452,14 +469,14 @@ class NXLinkDaemonService : Service() {
         )
         DaemonState.recent.value = (listOf(entry) + DaemonState.recent.value).take(8)
         DaemonState.lastPreview.value = entry.preview
-        DaemonState.lastDirection.value = direction
+        DaemonState.lastDirection.value = sourceTag
         DaemonState.lastSync.value = entry.time
     }
 
     private fun previewOf(text: String): String {
         var flat = text.replace("\r", " ").replace("\n", " ")
         flat = flat.replace(Regex("\\s+"), " ").trim()
-        return if (flat.length <= 42) flat else flat.take(42) + "…"
+        return if (flat.length <= 36) flat else flat.take(36) + "…"
     }
 
     private fun notifyDaemon(text: String) {

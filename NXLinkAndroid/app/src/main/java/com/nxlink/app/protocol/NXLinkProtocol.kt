@@ -21,6 +21,8 @@ object NXLinkProtocol {
     const val AEAD_NONCE_BYTES = 12
     const val AEAD_OVERHEAD = 28
     const val SESSION_INFO = "NXLink-v1-SessionKey"
+    const val SESSION_INFO_PFS = "NXLink-v2-PFS-SessionKey"
+    const val X25519_KEY_BYTES = 32
     const val AUTH_PREFIX = "AUTH:"
 
     const val SERVICE_UUID_STRING = "7E400001-B5A3-F393-E0A9-E50E24DCCA9E"
@@ -153,7 +155,8 @@ data class HelloAuthMessage(
     val deviceId: String,
     val deviceName: String,
     val nonceB64: String?,
-    val authHmacB64: String?
+    val authHmacB64: String?,
+    val ephemeralPubB64: String? = null
 ) {
 
     fun toJsonBytes(): ByteArray {
@@ -164,6 +167,9 @@ data class HelloAuthMessage(
         json.put("deviceName", deviceName)
         json.put("nonceB64", nonceB64 ?: JSONObject.NULL)
         json.put("authHmacB64", authHmacB64 ?: JSONObject.NULL)
+        if (ephemeralPubB64 != null) {
+            json.put("ephemeralPubB64", ephemeralPubB64)
+        }
         return json.toString().toByteArray(Charsets.UTF_8)
     }
 
@@ -176,7 +182,8 @@ data class HelloAuthMessage(
                 deviceId = json.optString("deviceId", ""),
                 deviceName = json.optString("deviceName", ""),
                 nonceB64 = if (!json.has("nonceB64") || json.isNull("nonceB64")) null else json.getString("nonceB64"),
-                authHmacB64 = if (!json.has("authHmacB64") || json.isNull("authHmacB64")) null else json.getString("authHmacB64")
+                authHmacB64 = if (!json.has("authHmacB64") || json.isNull("authHmacB64")) null else json.getString("authHmacB64"),
+                ephemeralPubB64 = if (!json.has("ephemeralPubB64") || json.isNull("ephemeralPubB64")) null else json.getString("ephemeralPubB64")
             )
         }
     }

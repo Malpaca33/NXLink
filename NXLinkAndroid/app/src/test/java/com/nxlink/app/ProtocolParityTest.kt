@@ -221,4 +221,27 @@ class ProtocolParityTest {
         } catch (expected: IllegalArgumentException) {
         }
     }
+
+    @Test
+    fun x25519PfsSessionKeyMatchesBothSides() {
+        val master = CryptoEngine.generateMasterKey()
+        val macNonce = CryptoEngine.randomBytes(16)
+        val androidNonce = CryptoEngine.randomBytes(16)
+        val alice = CryptoEngine.generateEphemeralX25519()
+        val bob = CryptoEngine.generateEphemeralX25519()
+
+        assertEquals(32, alice.publicKeyRaw32.size)
+        assertEquals(32, bob.publicKeyRaw32.size)
+
+        val secretA = CryptoEngine.x25519SharedSecret(alice.privateKey, bob.publicKeyRaw32)
+        val secretB = CryptoEngine.x25519SharedSecret(bob.privateKey, alice.publicKeyRaw32)
+        assertTrue(CryptoEngine.constantTimeEquals(secretA, secretB))
+
+        val keyA = CryptoEngine.deriveSessionKeyPfs(master, secretA, macNonce, androidNonce)
+        val keyB = CryptoEngine.deriveSessionKeyPfs(master, secretB, macNonce, androidNonce)
+        assertTrue(CryptoEngine.constantTimeEquals(keyA, keyB))
+
+        val v1Key = CryptoEngine.deriveSessionKey(master, macNonce, androidNonce)
+        assertTrue(!CryptoEngine.constantTimeEquals(keyA, v1Key))
+    }
 }

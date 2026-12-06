@@ -1,10 +1,17 @@
 package com.nxlink.app.protocol
 
+import java.security.KeyFactory
+import java.security.KeyPair
+import java.security.KeyPairGenerator
 import java.security.MessageDigest
+import java.security.PrivateKey
 import java.security.SecureRandom
+import java.security.spec.NamedParameterSpec
+import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
+import javax.crypto.KeyAgreement
 import javax.crypto.Mac
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -69,6 +76,69 @@ object CryptoEngine {
             counter += 1
         }
         return out
+    }
+
+    private val X25519_SPKI_PREFIX = byteArrayOf(
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x03, 0x21, 0x00
+    )
+
+    data class EphemeralX25519(val privateKey: PrivateKey, val publicKeyRaw32: ByteArray)
+
+    fun generateEphemeralX25519(): EphemeralX25519 {
+        val kpg = KeyPairGenerator.getInstance("XDH")
+        kpg.initialize(NamedParameterSpec.X25519, secureRandom)
+        val kp: KeyPair = kpg.generateKeyPair()
+        val encoded = kp.public.encoded
+        val raw32 = encoded.copyOfRange(encoded.size - NXLinkProtocol.X25519_KEY_BYTES, encoded.size)
+        return EphemeralX25519(kp.private, raw32)
+    }
+
+    fun x25519SharedSecret(privateKey: PrivateKey, peerPublicRaw32: ByteArray): ByteArray {
+        require(peerPublicRaw32.size == NXLinkProtocol.X25519_KEY_BYTES) {
+            "X25519 公钥必须是 32 字节，实际 ${peerPublicRaw32.size}"
+        }
+        val spki = ByteArray(X25519_SPKI_PREFIX.size + peerPublicRaw32.size)
+        System.arraycopy(X25519_SPKI_PREFIX, 0, spki, 0, X25519_SPKI_PREFIX.size)
+        System.arraycopy(peerPublicRaw32, 0, spki, X25519_SPKI_PREFIX.size, peerPublicRaw32.size)
+        val peerKey = KeyFactory.getInstance("XDH").generatePublic(X509EncodedKeySpec(spki))
+        val ka = KeyAgreement.getInstance("XDH")
+        ka.init(privateKey)
+        ka.doPhase(peerKey, true)
+        return ka.generateSecret()
+    }
+
+    fun deriveSessionKeyPfs(
+        masterKey: ByteArray,
+        ecdhSecret: ByteArray,
+        macNonce: ByteArray,
+        androidNonce: ByteArray
+    ): ByteArray {
+        require(masterKey.size == NXLinkProtocol.MASTER_KEY_BYTES) {
+            "masterKey 必须是 32 字节，实际 ${masterKey.size}"
+        }
+        require(ecdhSecret.size == NXLinkProtocol.X25519_KEY_BYTES) {
+            "ecdhSecret 必须是 32 字节，实际 ${ecdhSecret.size}"
+        }
+        require(macNonce.size == NXLinkProtocol.HANDSHAKE_NONCE_BYTES) {
+            "macNonce 必须是 16 字节，实际 ${macNonce.size}"
+        }
+        require(androidNonce.size == NXLinkProtocol.HANDSHAKE_NONCE_BYTES) {
+            "androidNonce 必须是 16 字节，实际 ${androidNonce.size}"
+        }
+        val ikm = ByteArray(masterKey.size + ecdhSecret.size).also {
+            System.arraycopy(masterKey, 0, it, 0, masterKey.size)
+            System.arraycopy(ecdhSecret, 0, it, masterKey.size, ecdhSecret.size)
+        }
+        val salt = ByteArray(32).also {
+            System.arraycopy(macNonce, 0, it, 0, 16)
+            System.arraycopy(androidNonce, 0, it, 16, 16)
+        }
+        val prk = hkdfExtract(salt, ikm)
+        return hkdfExpand(
+            prk = prk,
+            info = NXLinkProtocol.SESSION_INFO_PFS.toByteArray(Charsets.UTF_8),
+            length = NXLinkProtocol.SESSION_KEY_BYTES
+        )
     }
 
     fun deriveSessionKey(

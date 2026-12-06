@@ -105,6 +105,7 @@ class BleProximityClient(
     @Volatile private var smoothedRssi: Float? = null
     @Volatile private var lastInboundAt: Long = 0L
     @Volatile private var pendingAndroidNonce: ByteArray? = null
+    @Volatile private var pendingEphemeralX25519: CryptoEngine.EphemeralX25519? = null
     @Volatile private var stagedText: String? = null
     @Volatile private var running = false
     @Volatile private var scanActive = false
@@ -125,6 +126,24 @@ class BleProximityClient(
     val currentState: LinkState get() = state
 
     fun activeSessionKey(): ByteArray? = sessionKey?.copyOf()
+
+    @SuppressLint("MissingPermission")
+    fun requestHighSpeedLink(highSpeed: Boolean) {
+        val gatt = gattHolder ?: return
+        runCatching {
+            gatt.requestConnectionPriority(
+                if (highSpeed) BluetoothGatt.CONNECTION_PRIORITY_HIGH
+                else BluetoothGatt.CONNECTION_PRIORITY_BALANCED
+            )
+            if (highSpeed) {
+                gatt.setPreferredPhy(
+                    BluetoothDevice.PHY_LE_2M_MASK,
+                    BluetoothDevice.PHY_LE_2M_MASK,
+                    BluetoothDevice.PHY_OPTION_NO_PREFERRED
+                )
+            }
+        }
+    }
 
     fun start() {
         if (running) return
@@ -390,14 +409,17 @@ class BleProximityClient(
         startHandshakeTimeout()
 
         val androidNonce = CryptoEngine.randomBytes(NXLinkProtocol.HANDSHAKE_NONCE_BYTES)
+        val ephemeral = runCatching { CryptoEngine.generateEphemeralX25519() }.getOrNull()
         pendingAndroidNonce = androidNonce
+        pendingEphemeralX25519 = ephemeral
         val step1 = HelloAuthMessage(
             step = 1,
             role = "android",
             deviceId = deviceId,
             deviceName = deviceName,
             nonceB64 = CryptoEngine.base64(androidNonce),
-            authHmacB64 = null
+            authHmacB64 = null,
+            ephemeralPubB64 = ephemeral?.let { CryptoEngine.base64(it.publicKeyRaw32) }
         )
         writeFrame(FrameType.HELLO_AUTH, step1.toJsonBytes())
 
@@ -427,6 +449,14 @@ class BleProximityClient(
                 val callback = object : BluetoothGattCallback() {
                     override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
                         if (newState == BluetoothProfile.STATE_CONNECTED) {
+                            runCatching {
+                                g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+                                g.setPreferredPhy(
+                                    BluetoothDevice.PHY_LE_2M_MASK,
+                                    BluetoothDevice.PHY_LE_2M_MASK,
+                                    BluetoothDevice.PHY_OPTION_NO_PREFERRED
+                                )
+                            }
                             g.discoverServices()
                         } else {
                             runCatching { g.close() }
@@ -567,7 +597,16 @@ class BleProximityClient(
                 val androidNonce = pendingAndroidNonce
                     ?: throw NXProtocolException("本机 nonce 丢失")
 
-                val key = CryptoEngine.deriveSessionKey(masterKey, macNonce, androidNonce)
+                val localEph = pendingEphemeralX25519
+                val peerEphPub = hello.ephemeralPubB64?.let { CryptoEngine.fromBase64(it) }
+                val key = if (localEph != null && peerEphPub != null && peerEphPub.size == NXLinkProtocol.X25519_KEY_BYTES) {
+                    val shared = CryptoEngine.x25519SharedSecret(localEph.privateKey, peerEphPub)
+                    CryptoEngine.deriveSessionKeyPfs(masterKey, shared, macNonce, androidNonce)
+                } else {
+                    CryptoEngine.deriveSessionKey(masterKey, macNonce, androidNonce)
+                }
+                pendingEphemeralX25519 = null
+
                 val expected = CryptoEngine.authHmacBase64(key, deviceId)
                 val received = hello.authHmacB64
                     ?: throw NXProtocolException("step2 缺少 authHmacB64")
@@ -591,7 +630,7 @@ class BleProximityClient(
                 handshakeTimeoutJob = null
                 setState(LinkState.ACTIVE)
                 listener.onPeerVerified(hello.deviceName.ifEmpty { hello.deviceId }, hello.deviceId)
-                log("双向验证通过，进入同步就绪态")
+                log(if (localEph != null && peerEphPub != null) "X25519 前向保密握手通过，进入同步就绪态" else "双向验证通过，进入同步就绪态")
 
                 val pending = stagedText
                 stagedText = null
