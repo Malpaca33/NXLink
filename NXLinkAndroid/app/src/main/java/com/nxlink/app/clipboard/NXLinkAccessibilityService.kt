@@ -24,7 +24,7 @@ class NXLinkAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
-        private const val MIN_PROBE_INTERVAL_MS = 650L
+        private const val SELF_OVERLAY_QUIET_MS = 500L
         @Volatile var isServiceConnected = false
             private set
         @Volatile private var instance: NXLinkAccessibilityService? = null
@@ -60,9 +60,9 @@ class NXLinkAccessibilityService : AccessibilityService() {
     }
 
     private val handler = Handler(Looper.getMainLooper())
-    private var lastProbeMs = 0L
-    private var probePending = false
     private var overlayView: View? = null
+    private var ignoreEventsUntilMs = 0L
+    private val probeRunnable = Runnable { probeClipboardViaOverlay(force = false) }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -82,35 +82,32 @@ class NXLinkAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null || !NXLinkDaemonService.isRunning) return
+        val now = SystemClock.elapsedRealtime()
+        if (now < ignoreEventsUntilMs || overlayView != null) return
         val pkg = event.packageName?.toString() ?: ""
         if (pkg == packageName) return
         val pkgLower = pkg.lowercase()
         if (pkgLower.contains("inputmethod") || pkgLower.endsWith("ime") || pkgLower.contains("keyboard")) return
         val cls = event.className?.toString() ?: ""
         if (cls.contains("EditText", ignoreCase = true) || cls.contains("InputMethod", ignoreCase = true)) return
-        val shouldProbe = when (event.eventType) {
+        val delayMs = when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_CLICKED,
-            AccessibilityEvent.TYPE_VIEW_LONG_CLICKED,
-            AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED,
             AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED,
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> true
-            else -> false
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED,
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> 240L
+            AccessibilityEvent.TYPE_VIEW_LONG_CLICKED,
+            AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> 420L
+            else -> return
         }
-        if (!shouldProbe) return
-        val now = SystemClock.elapsedRealtime()
-        if (probePending || now - lastProbeMs < MIN_PROBE_INTERVAL_MS) return
-        probePending = true
-        handler.postDelayed({
-            probePending = false
-            lastProbeMs = SystemClock.elapsedRealtime()
-            probeClipboardViaOverlay(force = false)
-        }, 160L)
+        handler.removeCallbacks(probeRunnable)
+        handler.postDelayed(probeRunnable, delayMs)
     }
 
     private fun probeClipboardViaOverlay(force: Boolean = false) {
         if (overlayView != null) return
         val wm = getSystemService(WindowManager::class.java) ?: return
         val cm = getSystemService(ClipboardManager::class.java) ?: return
+        ignoreEventsUntilMs = SystemClock.elapsedRealtime() + SELF_OVERLAY_QUIET_MS
 
         val view = object : View(this) {
             override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
@@ -141,6 +138,7 @@ class NXLinkAccessibilityService : AccessibilityService() {
     private fun removeOverlay() {
         val v = overlayView ?: return
         overlayView = null
+        ignoreEventsUntilMs = SystemClock.elapsedRealtime() + SELF_OVERLAY_QUIET_MS
         runCatching { getSystemService(WindowManager::class.java)?.removeViewImmediate(v) }
     }
 
@@ -153,7 +151,8 @@ class NXLinkAccessibilityService : AccessibilityService() {
             }
         }
         if (clip.itemCount == 0) return
-        val text = clip.getItemAt(0).text?.toString() ?: return
+        val item = clip.getItemAt(0)
+        val text = (item.text ?: item.coerceToText(this))?.toString() ?: return
         val raw = text.toByteArray(Charsets.UTF_8)
         if (raw.isEmpty() || raw.size > NXLinkProtocol.INLINE_TEXT_LIMIT) return
         val sha = CryptoEngine.sha256Hex(raw)

@@ -136,6 +136,7 @@ class NXLinkDaemonService : Service() {
 
         @Volatile var isRunning = false
             private set
+        @Volatile private var runningInstance: NXLinkDaemonService? = null
 
         fun start(context: Context) { context.startForegroundService(Intent(context, NXLinkDaemonService::class.java)) }
         fun stop(context: Context) { context.stopService(Intent(context, NXLinkDaemonService::class.java)) }
@@ -143,7 +144,14 @@ class NXLinkDaemonService : Service() {
             context.startForegroundService(Intent(context, NXLinkDaemonService::class.java).apply { action = ACTION_RELOAD_CONFIG })
         }
         fun sendText(context: Context, text: String) {
-            context.startForegroundService(Intent(context, NXLinkDaemonService::class.java).apply { action = ACTION_SEND_CLIP; putExtra(EXTRA_CLIP_TEXT, text) })
+            val svc = runningInstance
+            if (svc != null) {
+                svc.dispatchLocalText(text)
+                return
+            }
+            runCatching {
+                context.startService(Intent(context, NXLinkDaemonService::class.java).apply { action = ACTION_SEND_CLIP; putExtra(EXTRA_CLIP_TEXT, text) })
+            }
         }
         fun sendCurrentClipboardNow(context: Context) {
             context.startForegroundService(Intent(context, NXLinkDaemonService::class.java).apply { action = ACTION_SEND_CLIP })
@@ -233,6 +241,15 @@ class NXLinkDaemonService : Service() {
         )
         client.start()
         started = true; isRunning = true
+        runningInstance = this
+    }
+
+    internal fun dispatchLocalText(text: String) {
+        if (text.isEmpty() || !::client.isInitialized) return
+        lastLocalCopyAtMs = System.currentTimeMillis()
+        recordClip("手机", text, isFile = false, thumbnailUri = null)
+        scope.launch { client.sendText(text) }
+        notifyDaemon(DaemonState.state.value.label)
     }
 
     private fun emitTransfer(flow: MutableStateFlow<TransferProgress?>, p: TransferProgress?) {
@@ -287,6 +304,7 @@ class NXLinkDaemonService : Service() {
     }
 
     override fun onDestroy() {
+        if (runningInstance === this) runningInstance = null
         if (started) { client.stop(); clipboard.stop() }
         isRunning = false
         DaemonState.state.value = BleProximityClient.LinkState.IDLE
