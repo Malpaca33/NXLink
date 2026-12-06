@@ -24,8 +24,10 @@ object NXLinkProtocol {
     const val AUTH_PREFIX = "AUTH:"
     const val SERVICE_UUID_STRING = "7E400001-B5A3-F393-E0A9-E50E24DCCA9E"
     const val PSM_UUID_STRING = "7E400002-B5A3-F393-E0A9-E50E24DCCA9E"
+    const val RFCOMM_UUID_STRING = "7E400003-B5A3-F393-E0A9-E50E24DCCA9E"
     val SERVICE_UUID: UUID = UUID.fromString(SERVICE_UUID_STRING)
     val PSM_UUID: UUID = UUID.fromString(PSM_UUID_STRING)
+    val RFCOMM_UUID: UUID = UUID.fromString(RFCOMM_UUID_STRING)
     const val HEARTBEAT_INTERVAL_MS = 20_000L
     const val HEARTBEAT_TIMEOUT_MS = 60_000L
     const val CLIP_POLL_INTERVAL_MS = 350L
@@ -56,7 +58,8 @@ enum class FrameType(val code: Byte) {
     STREAM_CHUNK(0x05),
     STREAM_ACK(0x06),
     PING_PONG(0x07),
-    TRANSFER_UPGRADE(0x08);
+    TRANSFER_UPGRADE(0x08),
+    TRANSFER_CANCEL(0x09);
 
     val isEncrypted: Boolean get() = this != HELLO_AUTH
     companion object {
@@ -133,17 +136,35 @@ data class HelloAuthMessage(
     val deviceName: String,
     val nonceB64: String?,
     val authHmacB64: String?,
-    val ephemeralPubB64: String? = null
+    val ephemeralPubB64: String? = null,
+    val deviceModel: String? = null,
+    val btClassicAddr: String? = null,
+    val rfcommChannel: Int? = null
 ) {
     fun toJsonBytes(): ByteArray = JSONObject().apply {
         put("step", step); put("role", role); put("deviceId", deviceId); put("deviceName", deviceName)
         put("nonceB64", nonceB64 ?: JSONObject.NULL); put("authHmacB64", authHmacB64 ?: JSONObject.NULL)
         if (ephemeralPubB64 != null) put("ephemeralPubB64", ephemeralPubB64)
+        if (deviceModel != null) put("deviceModel", deviceModel)
+        if (btClassicAddr != null) put("btClassicAddr", btClassicAddr)
+        if (rfcommChannel != null) put("rfcommChannel", rfcommChannel)
     }.toString().toByteArray(Charsets.UTF_8)
 
     companion object {
         fun parse(bytes: ByteArray): HelloAuthMessage = JSONObject(String(bytes, Charsets.UTF_8)).run {
-            HelloAuthMessage(getInt("step"), optString("role", "android"), optString("deviceId", ""), optString("deviceName", ""), optNullableString("nonceB64"), optNullableString("authHmacB64"), optNullableString("ephemeralPubB64"))
+            val ch = if (has("rfcommChannel") && !isNull("rfcommChannel")) optInt("rfcommChannel") else null
+            HelloAuthMessage(
+                getInt("step"),
+                optString("role", "android"),
+                optString("deviceId", ""),
+                optString("deviceName", ""),
+                optNullableString("nonceB64"),
+                optNullableString("authHmacB64"),
+                optNullableString("ephemeralPubB64"),
+                optNullableString("deviceModel"),
+                optNullableString("btClassicAddr"),
+                ch
+            )
         }
     }
 }
@@ -190,17 +211,43 @@ data class TransferOfferMessage(
     val tcpPort: Int,
     val lanIps: List<String>,
     val vpnIps: List<String>,
-    val files: List<TransferFileDescriptor>
+    val files: List<TransferFileDescriptor>,
+    val btClassicAddr: String? = null,
+    val rfcommChannel: Int? = null
 ) {
     fun toJsonBytes(): ByteArray = JSONObject().apply {
         put("transferId", transferId); put("kind", kind); put("autoAccept", autoAccept); put("tcpPort", tcpPort)
         put("lanIps", JSONArray(lanIps)); put("vpnIps", JSONArray(vpnIps)); put("files", JSONArray(files.map { it.toJson() }))
+        if (btClassicAddr != null) put("btClassicAddr", btClassicAddr)
+        if (rfcommChannel != null) put("rfcommChannel", rfcommChannel)
     }.toString().toByteArray(Charsets.UTF_8)
 
     companion object {
         fun parse(bytes: ByteArray): TransferOfferMessage = JSONObject(String(bytes, Charsets.UTF_8)).run {
             val arr = getJSONArray("files")
-            TransferOfferMessage(getString("transferId"), getString("kind"), optBoolean("autoAccept", false), getInt("tcpPort"), optJSONArray("lanIps").toStringList(), optJSONArray("vpnIps").toStringList(), (0 until arr.length()).map { TransferFileDescriptor.parse(arr.getJSONObject(it)) })
+            val ch = if (has("rfcommChannel") && !isNull("rfcommChannel")) optInt("rfcommChannel") else null
+            TransferOfferMessage(
+                getString("transferId"),
+                getString("kind"),
+                optBoolean("autoAccept", false),
+                getInt("tcpPort"),
+                optJSONArray("lanIps").toStringList(),
+                optJSONArray("vpnIps").toStringList(),
+                (0 until arr.length()).map { TransferFileDescriptor.parse(arr.getJSONObject(it)) },
+                optNullableString("btClassicAddr"),
+                ch
+            )
+        }
+    }
+}
+
+data class TransferCancelMessage(val transferId: String, val reason: String? = null) {
+    fun toJsonBytes(): ByteArray = JSONObject().apply {
+        put("transferId", transferId); put("reason", reason ?: JSONObject.NULL)
+    }.toString().toByteArray(Charsets.UTF_8)
+    companion object {
+        fun parse(bytes: ByteArray): TransferCancelMessage = JSONObject(String(bytes, Charsets.UTF_8)).run {
+            TransferCancelMessage(getString("transferId"), optNullableString("reason"))
         }
     }
 }

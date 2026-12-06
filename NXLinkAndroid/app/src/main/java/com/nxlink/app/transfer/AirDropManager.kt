@@ -1,5 +1,8 @@
 package com.nxlink.app.transfer
 
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothSocket
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
@@ -53,6 +56,7 @@ class AirDropManager(
     companion object {
         private const val TAG = "NXLinkAirDrop"
         private const val BLE_CHUNK_BYTES = 16_384
+        private const val RFCOMM_CHUNK_BYTES = 32_768
         private const val TCP_CHUNK_BYTES = 245_760
         private const val TCP_CONNECT_TIMEOUT_MS = 350
         private const val TCP_PROBE_TIMEOUT_MS = 250
@@ -132,11 +136,13 @@ class AirDropManager(
         val wakeSignal = Channel<Unit>(Channel.CONFLATED)
         var acceptJob: Job? = null
         @Volatile var upgradedSocket: Socket? = null
+        @Volatile var rfcommSocket: BluetoothSocket? = null
         @Volatile var upgradeReady: Boolean = false
         @Volatile var upgradeEpoch: Int = 0
         @Volatile var pendingRewindOffsets: List<Long>? = null
         @Volatile var pendingDowngradeOffsets: List<Long>? = null
         @Volatile var failedError: String? = null
+        @Volatile var cancelled: Boolean = false
         @Volatile var lastAckAtMs: Long = SystemClock.elapsedRealtime()
         val ackedFiles = ConcurrentHashMap<Int, StreamAckMessage>()
         val notifiedSentFiles = ConcurrentHashMap.newKeySet<Int>()
@@ -153,6 +159,7 @@ class AirDropManager(
         val totalBytes: Long = offer.files.sumOf { it.sizeBytes }.coerceAtLeast(1L)
         @Volatile var lastActivityMs: Long = startedAtMs
         @Volatile var tcpSocket: Socket? = null
+        @Volatile var rfcommSocket: BluetoothSocket? = null
         @Volatile var probingUpgrade: Boolean = false
         @Volatile var aborted: Boolean = false
         val tcpWriteMutex = Mutex()
@@ -416,13 +423,24 @@ class AirDropManager(
                 null
             }
 
+            val initialRfcomm = if (initialSock == null && decision.reason == "rfcomm") {
+                val addr = client.peerBtClassicAddr
+                val ch = client.peerRfcommChannel
+                if (!addr.isNullOrEmpty() && ch > 0) {
+                    connectVerifiedRfcomm(addr, ch, key, transferId)?.also { rf ->
+                        pending.rfcommSocket = rf
+                        launchOutboundRfcommReader(rf, key, pending)
+                    }
+                } else null
+            } else null
+
             val startedAt = SystemClock.elapsedRealtime()
             val totalBytes = stagedFiles.sumOf { it.descriptor.sizeBytes }.coerceAtLeast(1L)
-            if (initialSock == null && totalBytes > NXLinkProtocol.MAX_BLE_TOTAL_BYTES) {
+            if (initialSock == null && initialRfcomm == null && totalBytes > NXLinkProtocol.MAX_BLE_TOTAL_BYTES) {
                 throw IllegalStateException("文件超过 100MB，请插 USB 或连 Wi-Fi")
             }
 
-            val finalLabel = streamOutbound(client, key, pending, initialSock, displayTitle, firstThumbPath, startedAt, totalBytes)
+            val finalLabel = streamOutbound(client, key, pending, initialSock, initialRfcomm, displayTitle, firstThumbPath, startedAt, totalBytes)
 
             val elapsedSec = ((SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(50L)) / 1000.0
             val avgSpeed = formatSpeed(totalBytes / elapsedSec)
@@ -431,15 +449,42 @@ class AirDropManager(
             onOutboundProgress(TransferProgress(transferId, displayTitle, "已发送", finalLabel, 1f, avgSpeed, batchTag(stagedFiles.size, stagedFiles.size), firstThumbPath, completed = true))
         } catch (e: Exception) {
             Log.w(TAG, "sendUris failed: ${e.message}")
-            onOutboundProgress(TransferProgress(transferId, "传输未完成", "正在发送", "失败", 0f, error = e.message ?: "发送失败"))
+            val errMsg = e.message ?: "发送失败"
+            onOutboundProgress(TransferProgress(transferId, if (errMsg == "已取消") "已取消" else "传输未完成", if (errMsg == "已取消") "已取消" else "正在发送", if (errMsg == "已取消") "已取消" else "失败", 0f, error = errMsg))
         } finally {
             pendingOutbound.remove(transferId)?.let { p ->
                 p.acceptJob?.cancel()
                 p.serverSocket?.let { runCatching { it.close() } }
                 p.upgradedSocket?.let { runCatching { it.close() } }
+                p.rfcommSocket?.let { runCatching { it.close() } }
             }
             runCatching { stagingDir.deleteRecursively() }
             releaseTransferLocks()
+        }
+    }
+
+    private fun launchOutboundRfcommReader(rf: BluetoothSocket, key: ByteArray, pending: PendingOutbound) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                val decoder = FrameDecoder(65_536)
+                val buf = ByteArray(16_384)
+                val input = rf.inputStream
+                while (isActive && pendingOutbound.containsKey(pending.transferId)) {
+                    val r = input.read(buf)
+                    if (r < 0) break
+                    if (r == 0) continue
+                    for (frame in decoder.append(buf, 0, r)) {
+                        val plain = runCatching { CryptoEngine.open(frame.payload, key) }.getOrNull() ?: continue
+                        when (frame.type) {
+                            FrameType.STREAM_ACK -> onStreamAck(StreamAckMessage.parse(plain))
+                            FrameType.TRANSFER_UPGRADE -> onTransferUpgrade(TransferUpgradeMessage.parse(plain))
+                            FrameType.TRANSFER_CANCEL -> onTransferCancel(TransferCancelMessage.parse(plain))
+                            else -> Unit
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -458,6 +503,7 @@ class AirDropManager(
                         when (frame.type) {
                             FrameType.STREAM_ACK -> onStreamAck(StreamAckMessage.parse(plain))
                             FrameType.TRANSFER_UPGRADE -> onTransferUpgrade(TransferUpgradeMessage.parse(plain))
+                            FrameType.TRANSFER_CANCEL -> onTransferCancel(TransferCancelMessage.parse(plain))
                             else -> Unit
                         }
                     }
@@ -492,6 +538,7 @@ class AirDropManager(
         key: ByteArray,
         pending: PendingOutbound,
         initialSock: Socket?,
+        initialRfcomm: BluetoothSocket?,
         displayTitle: String,
         thumbPath: String?,
         startedAt: Long,
@@ -499,8 +546,15 @@ class AirDropManager(
     ): String = withContext(Dispatchers.IO) {
         var activeSock: Socket? = initialSock
         var tcpOut: OutputStream? = activeSock?.getOutputStream()
-        var transportLabel = if (activeSock != null) "高速通道" else "蓝牙直连"
+        var activeRfcomm: BluetoothSocket? = initialRfcomm
+        var rfcommOut: OutputStream? = runCatching { activeRfcomm?.outputStream }.getOrNull()
+        var transportLabel = when {
+            activeSock != null -> "高速通道"
+            activeRfcomm != null -> "经典蓝牙高速"
+            else -> "蓝牙直连"
+        }
         val tcpBuf = ByteArray(TCP_CHUNK_BYTES)
+        val rfcommBuf = ByteArray(RFCOMM_CHUNK_BYTES)
         val bleBuf = ByteArray(BLE_CHUNK_BYTES)
 
         var cursorFileIdx = 0
@@ -600,14 +654,19 @@ class AirDropManager(
                     val desc = item.descriptor
 
                     if (desc.sizeBytes == 0L) {
-                        val res = sendChunk(client, key, pending, desc.fileIndex, 0L, ByteArray(0), activeSock, tcpOut) {
+                        val res = sendChunk(client, key, pending, desc.fileIndex, 0L, ByteArray(0), activeSock, tcpOut, activeRfcomm, rfcommOut, {
                             runCatching { activeSock?.close() }
                             activeSock = null
                             tcpOut = null
                             synchronized(pending.stateLock) { pending.upgradeReady = false }
+                            transportLabel = if (activeRfcomm != null) "经典蓝牙高速" else "蓝牙直连（已降级续传）"
+                        }, {
+                            runCatching { activeRfcomm?.close() }
+                            activeRfcomm = null
+                            rfcommOut = null
                             transportLabel = "蓝牙直连（已降级续传）"
-                        }
-                        if (res == BleProximityClient.StreamSendResult.CLOSED) throw IllegalStateException("蓝牙链路中断")
+                        })
+                        if (res == BleProximityClient.StreamSendResult.CLOSED) throw IllegalStateException(pending.failedError ?: "蓝牙链路中断")
                         if (res == BleProximityClient.StreamSendResult.PURGED) continue
                         cursorFileIdx += 1
                         cursorOffset = 0L
@@ -620,7 +679,11 @@ class AirDropManager(
                         currentRafIdx = cursorFileIdx
                     }
                     val raf = currentRaf!!
-                    val buf = if (tcpOut != null) tcpBuf else bleBuf
+                    val buf = when {
+                        tcpOut != null -> tcpBuf
+                        rfcommOut != null -> rfcommBuf
+                        else -> bleBuf
+                    }
                     val r = raf.read(buf)
                     if (r <= 0) {
                         closeCurrentRaf()
@@ -630,15 +693,21 @@ class AirDropManager(
                     }
                     val slice = if (r == buf.size) buf else buf.copyOf(r)
                     val curOffset = cursorOffset
-                    val res = sendChunk(client, key, pending, desc.fileIndex, curOffset, slice, activeSock, tcpOut) {
+                    val res = sendChunk(client, key, pending, desc.fileIndex, curOffset, slice, activeSock, tcpOut, activeRfcomm, rfcommOut, {
                         runCatching { activeSock?.close() }
                         activeSock = null
                         tcpOut = null
                         synchronized(pending.stateLock) { pending.upgradeReady = false }
-                        transportLabel = "蓝牙直连（已降级续传）"
+                        transportLabel = if (activeRfcomm != null) "经典蓝牙高速" else "蓝牙直连（已降级续传）"
                         Log.w(TAG, "高速通道中断，降级蓝牙续传 transfer=${pending.transferId}")
-                    }
-                    if (res == BleProximityClient.StreamSendResult.CLOSED) throw IllegalStateException("蓝牙链路中断")
+                    }, {
+                        runCatching { activeRfcomm?.close() }
+                        activeRfcomm = null
+                        rfcommOut = null
+                        transportLabel = "蓝牙直连（已降级续传）"
+                        Log.w(TAG, "经典蓝牙中断，降级 BLE 续传 transfer=${pending.transferId}")
+                    })
+                    if (res == BleProximityClient.StreamSendResult.CLOSED) throw IllegalStateException(pending.failedError ?: "蓝牙链路中断")
                     if (res == BleProximityClient.StreamSendResult.PURGED) {
                         raf.seek(curOffset)
                         continue
@@ -697,6 +766,7 @@ class AirDropManager(
         } finally {
             closeCurrentRaf()
             runCatching { activeSock?.close() }
+            runCatching { activeRfcomm?.close() }
         }
     }
 
@@ -709,7 +779,10 @@ class AirDropManager(
         slice: ByteArray,
         activeSock: Socket?,
         tcpOut: OutputStream?,
-        onTcpDropped: () -> Unit
+        activeRfcomm: BluetoothSocket?,
+        rfcommOut: OutputStream?,
+        onTcpDropped: () -> Unit,
+        onRfcommDropped: () -> Unit
     ): BleProximityClient.StreamSendResult {
         if (activeSock != null && tcpOut != null) {
             val ok = runCatching {
@@ -718,6 +791,15 @@ class AirDropManager(
             }.isSuccess
             if (ok) return BleProximityClient.StreamSendResult.SENT
             onTcpDropped()
+        }
+
+        if (activeRfcomm != null && rfcommOut != null) {
+            val ok = runCatching {
+                val plain = StreamChunkCodec.encode(pending.transferId, fileIndex, offset.toInt(), slice)
+                rfcommOut.write(CryptoEngine.sealFrame(FrameType.STREAM_CHUNK, plain, key))
+            }.isSuccess
+            if (ok) return BleProximityClient.StreamSendResult.SENT
+            onRfcommDropped()
         }
 
         if (slice.size <= BLE_CHUNK_BYTES) {
@@ -810,6 +892,44 @@ class AirDropManager(
         pending.wakeSignal.trySend(Unit)
     }
 
+    fun cancelTransfer(transferId: String) {
+        val client = clientProvider()
+        pendingOutbound[transferId]?.let { pending ->
+            pending.cancelled = true
+            if (pending.failedError == null) pending.failedError = "已取消"
+            runCatching { pending.serverSocket?.close() }
+            runCatching { pending.upgradedSocket?.close() }
+            runCatching { pending.rfcommSocket?.close() }
+            client?.purgeStreamChunks(transferId)
+            client?.sendTransferCancel(TransferCancelMessage(transferId, "发送端已取消"))
+            pending.decisionDeferred.complete(TransferDecisionMessage(transferId, false, "已取消"))
+            pending.wakeSignal.trySend(Unit)
+            return
+        }
+        inboundSessions[transferId]?.let { session ->
+            client?.sendTransferCancel(TransferCancelMessage(transferId, "接收端已取消"))
+            abortInboundSession(session, "已取消")
+        }
+    }
+
+    fun onTransferCancel(cancel: TransferCancelMessage) {
+        val reason = cancel.reason ?: "对端已取消"
+        pendingOutbound[cancel.transferId]?.let { pending ->
+            pending.cancelled = true
+            if (pending.failedError == null) pending.failedError = reason
+            runCatching { pending.serverSocket?.close() }
+            runCatching { pending.upgradedSocket?.close() }
+            runCatching { pending.rfcommSocket?.close() }
+            clientProvider()?.purgeStreamChunks(cancel.transferId)
+            pending.decisionDeferred.complete(TransferDecisionMessage(cancel.transferId, false, reason))
+            pending.wakeSignal.trySend(Unit)
+            return
+        }
+        inboundSessions[cancel.transferId]?.let { session ->
+            abortInboundSession(session, reason)
+        }
+    }
+
     fun onTransferOffer(offer: TransferOfferMessage) {
         scope.launch {
             val client = clientProvider() ?: return@launch
@@ -832,20 +952,108 @@ class AirDropManager(
                 raceVerifiedTcpConnect(candidates, offer.tcpPort, key, offer.transferId)
             } else null
 
+            val rfcommSock = if (tcpResult == null) {
+                val addr = offer.btClassicAddr ?: client.peerBtClassicAddr
+                val ch = offer.rfcommChannel ?: client.peerRfcommChannel
+                if (!addr.isNullOrEmpty() && ch > 0) {
+                    connectVerifiedRfcomm(addr, ch, key, offer.transferId)
+                } else null
+            } else null
+
             val transport = when {
-                tcpResult == null -> "蓝牙直连"
-                tcpResult.first == "127.0.0.1" -> "USB 高速"
-                else -> "Wi-Fi 高速"
+                tcpResult != null && tcpResult.first == "127.0.0.1" -> "USB 高速"
+                tcpResult != null -> "Wi-Fi 高速"
+                rfcommSock != null -> "经典蓝牙高速"
+                else -> "蓝牙直连"
             }
             val session = InboundSession(offer, transport, tempDir)
             session.tcpSocket = tcpResult?.second
+            session.rfcommSocket = rfcommSock
             inboundSessions[offer.transferId] = session
 
-            client.sendTransferDecision(TransferDecisionMessage(offer.transferId, true, if (tcpResult != null) "tcp" else "ble"))
+            val reason = when {
+                tcpResult != null -> "tcp"
+                rfcommSock != null -> "rfcomm"
+                else -> "ble"
+            }
+            client.sendTransferDecision(TransferDecisionMessage(offer.transferId, true, reason))
             val title = offer.files.firstOrNull()?.fileName ?: "接收文件"
             onInboundProgress(TransferProgress(offer.transferId, title, "正在接收", transport, 0.02f, batchLabel = batchTag(0, offer.files.size)))
 
             if (tcpResult != null) receiveViaTcp(tcpResult.second, session, key)
+            else if (rfcommSock != null) receiveViaRfcomm(rfcommSock, session, key)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun connectVerifiedRfcomm(
+        macAddr: String,
+        channel: Int,
+        sessionKey: ByteArray,
+        transferId: String
+    ): BluetoothSocket? = withContext(Dispatchers.IO) {
+        val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter ?: return@withContext null
+        if (!adapter.isEnabled) return@withContext null
+        val device = runCatching { adapter.getRemoteDevice(macAddr) }.getOrNull() ?: return@withContext null
+        val probe = expectedTcpProbe(sessionKey, transferId)
+
+        withTimeoutOrNull(3_200L) {
+            val attempts = listOf(
+                { device.createInsecureRfcommSocketToServiceRecord(NXLinkProtocol.RFCOMM_UUID) },
+                {
+                    val m = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
+                    m.invoke(device, channel) as BluetoothSocket
+                }
+            )
+            for (factory in attempts) {
+                val sock = runCatching { factory() }.getOrNull() ?: continue
+                val verified = runCatching {
+                    sock.connect()
+                    val out = sock.outputStream
+                    out.write(probe)
+                    out.flush()
+                    val reply = ByteArray(TCP_PROBE_LEN)
+                    if (readExact(sock.inputStream, reply) == TCP_PROBE_LEN && CryptoEngine.constantTimeEquals(probe, reply)) {
+                        sock
+                    } else {
+                        runCatching { sock.close() }; null
+                    }
+                }.getOrNull()
+                if (verified != null) {
+                    Log.i(TAG, "经典蓝牙 RFCOMM 连接成功 addr=$macAddr ch=$channel transfer=$transferId")
+                    return@withTimeoutOrNull verified
+                }
+                runCatching { sock.close() }
+            }
+            null
+        }
+    }
+
+    private suspend fun receiveViaRfcomm(sock: BluetoothSocket, session: InboundSession, key: ByteArray) = withContext(Dispatchers.IO) {
+        val decoder = FrameDecoder(300_008)
+        val buf = ByteArray(65_536)
+        try {
+            val input = sock.inputStream
+            while (inboundSessions.containsKey(session.offer.transferId) && !session.aborted) {
+                val r = input.read(buf)
+                if (r < 0) break
+                if (r == 0) continue
+                for (frame in decoder.append(buf, 0, r)) {
+                    val plain = runCatching { CryptoEngine.open(frame.payload, key) }.getOrNull() ?: continue
+                    when (frame.type) {
+                        FrameType.STREAM_CHUNK -> handleInboundChunk(StreamChunkCodec.decode(plain))
+                        FrameType.TRANSFER_CANCEL -> onTransferCancel(TransferCancelMessage.parse(plain))
+                        else -> Unit
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "RFCOMM receive ended: ${e.message}")
+        } finally {
+            synchronized(session) {
+                if (session.rfcommSocket === sock) session.rfcommSocket = null
+            }
+            runCatching { sock.close() }
         }
     }
 
@@ -1064,13 +1272,17 @@ class AirDropManager(
     private fun cleanupInbound(transferId: String, delayCloseTcp: Boolean) {
         val session = inboundSessions.remove(transferId) ?: return
         val sockToClose: Socket?
+        val rfToClose: BluetoothSocket?
         synchronized(session) {
             session.fileOutputs.values.forEach { runCatching { it.close() } }
             session.fileOutputs.clear()
             sockToClose = session.tcpSocket
             session.tcpSocket = null
+            rfToClose = session.rfcommSocket
+            session.rfcommSocket = null
         }
         runCatching { session.tempDir.deleteRecursively() }
+        if (rfToClose != null) runCatching { rfToClose.close() }
         if (sockToClose != null) {
             if (delayCloseTcp) {
                 scope.launch {

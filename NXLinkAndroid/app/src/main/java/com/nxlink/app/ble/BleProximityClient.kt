@@ -47,6 +47,7 @@ class BleProximityClient(
         fun onTransferOffer(offer: TransferOfferMessage) {}
         fun onTransferDecision(decision: TransferDecisionMessage) {}
         fun onTransferUpgrade(upgrade: TransferUpgradeMessage) {}
+        fun onTransferCancel(cancel: TransferCancelMessage) {}
         fun onStreamChunk(slice: StreamChunkSlice) {}
         fun onStreamAck(ack: StreamAckMessage) {}
         fun onLog(message: String)
@@ -86,6 +87,10 @@ class BleProximityClient(
     @Volatile private var state = LinkState.IDLE
     @Volatile private var socket: BluetoothSocket? = null
     @Volatile private var sessionKey: ByteArray? = null
+    @Volatile var peerBtClassicAddr: String? = null
+        private set
+    @Volatile var peerRfcommChannel: Int = 0
+        private set
     @Volatile private var smoothedRssi: Float? = null
     @Volatile private var lastInboundAt = 0L
     @Volatile private var pendingNonce: ByteArray? = null
@@ -151,6 +156,7 @@ class BleProximityClient(
     fun sendTransferOffer(offer: TransferOfferMessage) = state == LinkState.ACTIVE && enqueueControl(FrameType.TRANSFER_OFFER, offer.toJsonBytes())
     fun sendTransferDecision(decision: TransferDecisionMessage) = state == LinkState.ACTIVE && enqueueControl(FrameType.TRANSFER_DECISION, decision.toJsonBytes())
     fun sendTransferUpgrade(upgrade: TransferUpgradeMessage) = state == LinkState.ACTIVE && enqueueControl(FrameType.TRANSFER_UPGRADE, upgrade.toJsonBytes())
+    fun sendTransferCancel(cancel: TransferCancelMessage) = state == LinkState.ACTIVE && enqueueControl(FrameType.TRANSFER_CANCEL, cancel.toJsonBytes())
     fun sendStreamAck(ack: StreamAckMessage) = state == LinkState.ACTIVE && enqueueControl(FrameType.STREAM_ACK, ack.toJsonBytes())
 
     suspend fun sendStreamChunk(transferId: String, fileIndex: Int, chunkIndex: Int, bytes: ByteArray): StreamSendResult {
@@ -299,7 +305,7 @@ class BleProximityClient(
         val nonce = CryptoEngine.randomBytes(NXLinkProtocol.HANDSHAKE_NONCE_BYTES)
         val eph = runCatching { CryptoEngine.generateEphemeralX25519() }.getOrNull()
         pendingNonce = nonce; pendingEph = eph
-        enqueueControl(FrameType.HELLO_AUTH, HelloAuthMessage(1, "android", deviceId, deviceName, CryptoEngine.base64(nonce), null, eph?.let { CryptoEngine.base64(it.publicKeyRaw32) }).toJsonBytes())
+        enqueueControl(FrameType.HELLO_AUTH, HelloAuthMessage(1, "android", deviceId, deviceName, CryptoEngine.base64(nonce), null, eph?.let { CryptoEngine.base64(it.publicKeyRaw32) }, deviceModel = Build.MODEL).toJsonBytes())
         connectAttempt = 0
         startHeartbeat()
 
@@ -378,6 +384,7 @@ class BleProximityClient(
             FrameType.TRANSFER_OFFER -> listener.onTransferOffer(TransferOfferMessage.parse(plain))
             FrameType.TRANSFER_DECISION -> listener.onTransferDecision(TransferDecisionMessage.parse(plain))
             FrameType.TRANSFER_UPGRADE -> listener.onTransferUpgrade(TransferUpgradeMessage.parse(plain))
+            FrameType.TRANSFER_CANCEL -> listener.onTransferCancel(TransferCancelMessage.parse(plain))
             FrameType.STREAM_CHUNK -> listener.onStreamChunk(StreamChunkCodec.decode(plain))
             FrameType.STREAM_ACK -> listener.onStreamAck(StreamAckMessage.parse(plain))
             FrameType.PING_PONG -> if (PingPongMessage.parse(plain).ping) enqueueControl(FrameType.PING_PONG, PingPongMessage(false, System.currentTimeMillis()).toJsonBytes())
@@ -400,7 +407,9 @@ class BleProximityClient(
         val received = h.authHmacB64 ?: throw NXProtocolException("step2 缺少 authHmacB64")
         if (!CryptoEngine.verifyAuthHmac(CryptoEngine.authHmacBase64(key, deviceId), received)) throw NXProtocolException("配对码校验失败")
         sessionKey = key
-        enqueueControl(FrameType.HELLO_AUTH, HelloAuthMessage(3, "android", deviceId, deviceName, CryptoEngine.base64(aNonce), CryptoEngine.authHmacBase64(key, h.deviceId)).toJsonBytes())
+        peerBtClassicAddr = h.btClassicAddr
+        peerRfcommChannel = h.rfcommChannel ?: 0
+        enqueueControl(FrameType.HELLO_AUTH, HelloAuthMessage(3, "android", deviceId, deviceName, CryptoEngine.base64(aNonce), CryptoEngine.authHmacBase64(key, h.deviceId), deviceModel = Build.MODEL).toJsonBytes())
         handshakeTimeoutJob?.cancel(); handshakeTimeoutJob = null
         setState(LinkState.ACTIVE)
         listener.onPeerVerified(h.deviceName.ifEmpty { h.deviceId }, h.deviceId)

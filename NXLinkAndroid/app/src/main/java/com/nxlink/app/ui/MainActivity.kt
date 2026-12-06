@@ -483,10 +483,10 @@ private fun HomeScreen(p: ApplePalette) {
             }
 
             AnimatedVisibility(outboundTransfer != null, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
-                outboundTransfer?.let { TransferCard(it, p) }
+                outboundTransfer?.let { TransferCard(it, p) { NXLinkDaemonService.cancelTransfer(context, it.transferId) } }
             }
             AnimatedVisibility(inboundTransfer != null, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
-                inboundTransfer?.let { TransferCard(it, p) }
+                inboundTransfer?.let { TransferCard(it, p) { NXLinkDaemonService.cancelTransfer(context, it.transferId) } }
             }
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -740,7 +740,7 @@ private fun ActionTile(modifier: Modifier, icon: ImageVector, title: String, sub
 }
 
 @Composable
-private fun TransferCard(progress: TransferProgress, p: ApplePalette) {
+private fun TransferCard(progress: TransferProgress, p: ApplePalette, onCancel: (() -> Unit)? = null) {
     val barColor = when {
         progress.error != null -> p.amber
         progress.completed -> p.green
@@ -749,6 +749,7 @@ private fun TransferCard(progress: TransferProgress, p: ApplePalette) {
     val smoothProgress by animateFloatAsState(progress.progress.coerceIn(0f, 1f), tween(180), label = "prog")
     val meta = listOf(progress.transport, progress.batchLabel, progress.speedLabel).filter { it.isNotEmpty() }.joinToString(" · ")
     val thumbBitmap = rememberAsyncThumbnail(uri = null, filePath = progress.thumbnailPath)
+    val canCancel = onCancel != null && !progress.completed && progress.error == null && progress.transferId.isNotEmpty() && !progress.transferId.startsWith("queue_")
     AppleCard(p) {
         Row(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             if (thumbBitmap != null) {
@@ -765,6 +766,14 @@ private fun TransferCard(progress: TransferProgress, p: ApplePalette) {
                     Text(meta, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = barColor)
                 }
                 LinearProgressIndicator(progress = { smoothProgress }, modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape), color = barColor, trackColor = p.cardSubtle)
+            }
+            if (canCancel) {
+                Box(
+                    modifier = Modifier.size(28.dp).clip(CircleShape).background(p.cardSubtle).clickable { onCancel?.invoke() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("×", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = p.inkSecondary)
+                }
             }
         }
     }

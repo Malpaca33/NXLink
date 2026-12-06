@@ -131,8 +131,10 @@ class NXLinkDaemonService : Service() {
         const val ACTION_SEND_CLIP = "com.nxlink.app.action.SEND_CLIP"
         const val ACTION_COPY_LATEST = "com.nxlink.app.action.COPY_LATEST"
         const val ACTION_SEND_URIS = "com.nxlink.app.action.SEND_URIS"
+        const val ACTION_CANCEL_TRANSFER = "com.nxlink.app.action.CANCEL_TRANSFER"
         const val EXTRA_CLIP_TEXT = "clip_text"
         const val EXTRA_URIS = "uris"
+        const val EXTRA_TRANSFER_ID = "transfer_id"
 
         @Volatile var isRunning = false
             private set
@@ -163,6 +165,20 @@ class NXLinkDaemonService : Service() {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             })
         }
+        fun cancelTransfer(context: Context, transferId: String) {
+            if (transferId.isEmpty()) return
+            val svc = runningInstance
+            if (svc != null) {
+                svc.cancelTransferInternal(transferId)
+                return
+            }
+            runCatching {
+                context.startService(Intent(context, NXLinkDaemonService::class.java).apply {
+                    action = ACTION_CANCEL_TRANSFER
+                    putExtra(EXTRA_TRANSFER_ID, transferId)
+                })
+            }
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -181,6 +197,7 @@ class NXLinkDaemonService : Service() {
         override fun onTransferOffer(offer: TransferOfferMessage) { airDrop.onTransferOffer(offer) }
         override fun onTransferDecision(decision: TransferDecisionMessage) { airDrop.onTransferDecision(decision) }
         override fun onTransferUpgrade(upgrade: TransferUpgradeMessage) { airDrop.onTransferUpgrade(upgrade) }
+        override fun onTransferCancel(cancel: TransferCancelMessage) { airDrop.onTransferCancel(cancel) }
         override fun onStreamChunk(slice: StreamChunkSlice) { airDrop.onStreamChunk(slice) }
         override fun onStreamAck(ack: StreamAckMessage) { airDrop.onStreamAck(ack) }
         override fun onLog(message: String) { Log.i(TAG, message); DaemonState.log(message) }
@@ -250,6 +267,10 @@ class NXLinkDaemonService : Service() {
         notifyDaemon(DaemonState.state.value.label)
     }
 
+    internal fun cancelTransferInternal(transferId: String) {
+        if (::airDrop.isInitialized) airDrop.cancelTransfer(transferId)
+    }
+
     private fun emitTransfer(flow: MutableStateFlow<TransferProgress?>, p: TransferProgress?) {
         flow.value = p
         if (p?.completed == true || p?.error != null) {
@@ -281,6 +302,10 @@ class NXLinkDaemonService : Service() {
                     intent.getParcelableArrayListExtra(EXTRA_URIS)
                 }
                 if (!uris.isNullOrEmpty() && ::airDrop.isInitialized) airDrop.sendUris(uris)
+            }
+            ACTION_CANCEL_TRANSFER -> {
+                val tid = intent.getStringExtra(EXTRA_TRANSFER_ID)
+                if (!tid.isNullOrEmpty() && ::airDrop.isInitialized) airDrop.cancelTransfer(tid)
             }
             ACTION_RELOAD_CONFIG -> {
                 val masterKey = NXLinkPrefs.masterKeyBytes(this)
