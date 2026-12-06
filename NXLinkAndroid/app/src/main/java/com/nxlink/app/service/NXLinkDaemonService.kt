@@ -3,23 +3,32 @@ package com.nxlink.app.service
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import com.nxlink.app.ble.BleProximityClient
 import com.nxlink.app.clipboard.ClipboardProvider
-import com.nxlink.app.clipboard.ForegroundClipboardProvider
 import com.nxlink.app.clipboard.ShizukuBridge
-import com.nxlink.app.clipboard.ShizukuClipboardProvider
+import com.nxlink.app.clipboard.SmartClipboardProvider
 import com.nxlink.app.protocol.CryptoEngine
+import com.nxlink.app.protocol.StreamAckMessage
+import com.nxlink.app.protocol.StreamChunkSlice
+import com.nxlink.app.protocol.TransferDecisionMessage
+import com.nxlink.app.protocol.TransferOfferMessage
+import com.nxlink.app.transfer.AirDropManager
+import com.nxlink.app.transfer.TransferProgress
+import com.nxlink.app.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -27,7 +36,13 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
-data class RecentClip(val direction: String, val preview: String, val time: String)
+data class RecentClip(
+    val direction: String,
+    val preview: String,
+    val fullText: String?,
+    val time: String,
+    val isFile: Boolean = false
+)
 
 object DaemonState {
     val state = MutableStateFlow(BleProximityClient.LinkState.IDLE)
@@ -39,6 +54,8 @@ object DaemonState {
     val recent = MutableStateFlow<List<RecentClip>>(emptyList())
     val logs = MutableStateFlow<List<String>>(emptyList())
     val backend = MutableStateFlow("未启动")
+    val backgroundCapable = MutableStateFlow(false)
+    val transfer = MutableStateFlow<TransferProgress?>(null)
 
     fun log(line: String) {
         logs.value = (logs.value + line).takeLast(80)
@@ -50,6 +67,8 @@ object NXLinkPrefs {
     private const val FILE = "nxlink_prefs"
     private const val KEY_MASTER = "master_key_b64"
     private const val KEY_DEVICE_ID = "device_id"
+    private const val KEY_PAUSE_SCREEN_OFF = "pause_screen_off"
+    private const val KEY_SKIP_SENSITIVE = "skip_sensitive"
 
     fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -60,10 +79,28 @@ object NXLinkPrefs {
         prefs(context).edit().putString(KEY_MASTER, base64.trim()).apply()
     }
 
+    fun clearMasterKey(context: Context) {
+        prefs(context).edit().remove(KEY_MASTER).apply()
+    }
+
     fun masterKeyBytes(context: Context): ByteArray? {
         val base64 = masterKeyB64(context) ?: return null
         val bytes = CryptoEngine.fromBase64(base64) ?: return null
         return if (bytes.size == 32) bytes else null
+    }
+
+    fun pauseWhenScreenOff(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_PAUSE_SCREEN_OFF, true)
+
+    fun setPauseWhenScreenOff(context: Context, value: Boolean) {
+        prefs(context).edit().putBoolean(KEY_PAUSE_SCREEN_OFF, value).apply()
+    }
+
+    fun skipSensitive(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_SKIP_SENSITIVE, true)
+
+    fun setSkipSensitive(context: Context, value: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SKIP_SENSITIVE, value).apply()
     }
 
     fun deviceId(context: Context): String {
@@ -75,7 +112,7 @@ object NXLinkPrefs {
         return generated
     }
 
-    fun deviceName(): String = "NX721J"
+    fun deviceName(): String = Build.MODEL?.takeIf { it.isNotBlank() } ?: "NX721J"
 }
 
 class NXLinkDaemonService : Service() {
@@ -83,10 +120,14 @@ class NXLinkDaemonService : Service() {
     companion object {
         private const val TAG = "NXLinkService"
         private const val CHANNEL_ID = "nxlink_daemon"
+        private const val AIRDROP_CHANNEL_ID = "nxlink_airdrop"
         private const val NOTIFICATION_ID = 1001
+        private const val AIRDROP_NOTIFY_BASE = 2000
         const val ACTION_STOP = "com.nxlink.app.action.STOP"
         const val ACTION_SEND_CLIP = "com.nxlink.app.action.SEND_CLIP"
+        const val ACTION_SEND_URIS = "com.nxlink.app.action.SEND_URIS"
         const val EXTRA_CLIP_TEXT = "clip_text"
+        const val EXTRA_URIS = "uris"
 
         @Volatile
         var isRunning: Boolean = false
@@ -100,32 +141,79 @@ class NXLinkDaemonService : Service() {
         fun stop(context: Context) {
             context.stopService(Intent(context, NXLinkDaemonService::class.java))
         }
+
+        fun sendText(context: Context, text: String) {
+            val intent = Intent(context, NXLinkDaemonService::class.java).apply {
+                action = ACTION_SEND_CLIP
+                putExtra(EXTRA_CLIP_TEXT, text)
+            }
+            context.startForegroundService(intent)
+        }
+
+        fun sendCurrentClipboardNow(context: Context) {
+            val intent = Intent(context, NXLinkDaemonService::class.java).apply {
+                action = ACTION_SEND_CLIP
+            }
+            context.startForegroundService(intent)
+        }
+
+        fun sendUris(context: Context, uris: List<Uri>) {
+            val intent = Intent(context, NXLinkDaemonService::class.java).apply {
+                action = ACTION_SEND_URIS
+                putParcelableArrayListExtra(EXTRA_URIS, ArrayList(uris))
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startForegroundService(intent)
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var notificationManager: NotificationManager
     private lateinit var client: BleProximityClient
     private lateinit var clipboard: ClipboardProvider
+    private lateinit var airDrop: AirDropManager
     private var started = false
+    private var lastLocalCopyAtMs = 0L
+    private var airdropNotifySeq = 1
 
     private val listener = object : BleProximityClient.Listener {
         override fun onStateChanged(state: BleProximityClient.LinkState) {
             DaemonState.state.value = state
-            notify(state.label)
+            notifyDaemon(state.label)
         }
 
         override fun onRssiChanged(smoothedRssi: Int) {
             DaemonState.rssi.value = smoothedRssi
         }
 
-        override fun onClipReceived(text: String) {
+        override fun onClipReceived(text: String, timestampMs: Long) {
+            if (timestampMs > 0L && lastLocalCopyAtMs > 0L && timestampMs + 1500L < lastLocalCopyAtMs) {
+                DaemonState.log("丢弃旧时间戳剪贴板帧，保留本机最新内容")
+                return
+            }
             clipboard.applyRemoteText(text)
-            recordClip("Mac", text)
-            notify(DaemonState.state.value.label)
+            recordClip("来自 Mac", text, isFile = false)
+            notifyDaemon(DaemonState.state.value.label)
         }
 
         override fun onPeerVerified(peerName: String, peerDeviceId: String) {
-            DaemonState.peerName.value = "$peerName · ${peerDeviceId.take(8)}…"
+            DaemonState.peerName.value = peerName
+        }
+
+        override fun onTransferOffer(offer: TransferOfferMessage) {
+            airDrop.onTransferOffer(offer)
+        }
+
+        override fun onTransferDecision(decision: TransferDecisionMessage) {
+            airDrop.onTransferDecision(decision)
+        }
+
+        override fun onStreamChunk(slice: StreamChunkSlice) {
+            airDrop.onStreamChunk(slice)
+        }
+
+        override fun onStreamAck(ack: StreamAckMessage) {
+            airDrop.onStreamAck(ack)
         }
 
         override fun onLog(message: String) {
@@ -137,22 +225,51 @@ class NXLinkDaemonService : Service() {
     override fun onCreate() {
         super.onCreate()
         notificationManager = getSystemService(NotificationManager::class.java)
-        createChannel()
+        createChannels()
         startAsForeground("正在初始化…")
 
         val masterKey = NXLinkPrefs.masterKeyBytes(this)
         if (masterKey == null) {
-            DaemonState.log("未配置 MasterKey，服务拒绝启动")
+            DaemonState.log("未配置配对码，服务拒绝启动")
             stopSelf()
             return
         }
 
-        clipboard = ForegroundClipboardProvider(this)
-        android.util.Log.i("NXLinkShizuku", "running=" + ShizukuBridge.isRunning() + " authorized=" + ShizukuBridge.isAuthorized() + " backend=" + clipboard.backendLabel)
+        clipboard = SmartClipboardProvider(
+            context = this,
+            pauseWhenScreenOff = { NXLinkPrefs.pauseWhenScreenOff(this) },
+            skipSensitive = { NXLinkPrefs.skipSensitive(this) }
+        )
+
         if (ShizukuBridge.isRunning() && !ShizukuBridge.isAuthorized()) {
             ShizukuBridge.requestPermission()
         }
-        DaemonState.backend.value = clipboard.backendLabel
+
+        airDrop = AirDropManager(
+            context = this,
+            clientProvider = { if (::client.isInitialized) client else null },
+            onProgress = { progress ->
+                DaemonState.transfer.value = progress
+                if (progress?.completed == true || progress?.error != null) {
+                    scope.launch {
+                        delay(3500)
+                        if (DaemonState.transfer.value?.transferId == progress.transferId) {
+                            DaemonState.transfer.value = null
+                        }
+                    }
+                }
+            },
+            onFileReceived = { fileName, mimeType, savedUri, isClipImage ->
+                val label = if (isClipImage) "图片 · $fileName" else "文件 · $fileName"
+                recordClip("来自 Mac", label, isFile = true)
+                notifyDaemon(DaemonState.state.value.label)
+                notifyAirDropReceived(fileName, mimeType, savedUri, isClipImage)
+            },
+            onFileSent = { title ->
+                recordClip("发到 Mac", "隔空投送 · $title", isFile = true)
+                notifyDaemon(DaemonState.state.value.label)
+            }
+        )
 
         client = BleProximityClient(
             context = this,
@@ -162,27 +279,50 @@ class NXLinkDaemonService : Service() {
             listener = listener
         )
 
-        clipboard.start { text ->
-            recordClip("手机", text)
-            notify(DaemonState.state.value.label)
-            scope.launch { client.sendText(text) }
-        }
+        clipboard.start(
+            onLocalText = { text ->
+                lastLocalCopyAtMs = System.currentTimeMillis()
+                recordClip("发到 Mac", text, isFile = false)
+                notifyDaemon(DaemonState.state.value.label)
+                scope.launch { client.sendText(text) }
+            },
+            onBackendChanged = { label, bgCapable ->
+                DaemonState.backend.value = label
+                DaemonState.backgroundCapable.value = bgCapable
+                DaemonState.log("剪贴板引擎：$label")
+            }
+        )
+
         client.start()
 
         started = true
         isRunning = true
-        DaemonState.log("前台服务已启动，等待 MAC 广播")
+        DaemonState.log("同步服务已启动")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_SEND_CLIP) {
-            val direct = intent.getStringExtra(EXTRA_CLIP_TEXT)
-            if (!direct.isNullOrEmpty()) sendClipText(direct) else sendCurrentClipboard()
-            return START_STICKY
-        }
-        if (intent?.action == ACTION_STOP) {
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_SEND_CLIP -> {
+                val direct = intent.getStringExtra(EXTRA_CLIP_TEXT)
+                if (!direct.isNullOrEmpty()) sendClipText(direct) else sendCurrentClipboard()
+            }
+
+            ACTION_SEND_URIS -> {
+                val uris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(EXTRA_URIS, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra(EXTRA_URIS)
+                }
+                if (!uris.isNullOrEmpty() && ::airDrop.isInitialized) {
+                    airDrop.sendUris(uris)
+                }
+            }
+
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
         }
         return START_STICKY
     }
@@ -195,7 +335,9 @@ class NXLinkDaemonService : Service() {
         isRunning = false
         DaemonState.state.value = BleProximityClient.LinkState.IDLE
         DaemonState.backend.value = "未启动"
-        DaemonState.log("前台服务已停止")
+        DaemonState.backgroundCapable.value = false
+        DaemonState.peerName.value = null
+        DaemonState.transfer.value = null
         notificationManager.cancel(NOTIFICATION_ID)
         super.onDestroy()
     }
@@ -203,42 +345,41 @@ class NXLinkDaemonService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun sendClipText(text: String) {
-        if (text.isEmpty()) return
-        if (::client.isInitialized) {
-            recordClip("手机", text)
-            scope.launch { client.sendText(text) }
-            notify(DaemonState.state.value.label)
-        }
+        if (text.isEmpty() || !::client.isInitialized) return
+        lastLocalCopyAtMs = System.currentTimeMillis()
+        recordClip("发到 Mac", text, isFile = false)
+        scope.launch { client.sendText(text) }
+        notifyDaemon(DaemonState.state.value.label)
     }
 
     private fun sendCurrentClipboard() {
-        val manager = getSystemService(android.content.ClipboardManager::class.java)
-        val clip = manager?.primaryClip
-        if (clip == null || clip.itemCount == 0) return
-        val text = clip.getItemAt(0).text?.toString() ?: return
-        if (text.isEmpty()) return
-        if (::client.isInitialized) {
-            recordClip("手机", text)
-            scope.launch { client.sendText(text) }
-            notify(DaemonState.state.value.label)
-        }
+        if (!::clipboard.isInitialized) return
+        val text = clipboard.readCurrentText() ?: return
+        sendClipText(text)
     }
 
-
-    private fun createChannel() {
-        val channel = NotificationChannel(
+    private fun createChannels() {
+        val daemonChannel = NotificationChannel(
             CHANNEL_ID,
             "NXLink 近场同步",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "保持与 Mac 的 BLE 近场剪贴板通道"
+            description = "保持与 Mac 的近场剪贴板与隔空投送通道"
             setShowBadge(false)
         }
-        notificationManager.createNotificationChannel(channel)
+        val airDropChannel = NotificationChannel(
+            AIRDROP_CHANNEL_ID,
+            "NXLink 隔空投送",
+            NotificationManager.IMPORTANCE_DEFAULT
+        ).apply {
+            description = "收到来自 Mac 的照片与文件提醒"
+        }
+        notificationManager.createNotificationChannel(daemonChannel)
+        notificationManager.createNotificationChannel(airDropChannel)
     }
 
     private fun startAsForeground(text: String) {
-        val notification = buildNotification(text)
+        val notification = buildDaemonNotification(text)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -250,30 +391,66 @@ class NXLinkDaemonService : Service() {
         }
     }
 
-    private fun buildNotification(stateText: String): Notification {
+    private fun buildDaemonNotification(stateText: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         val lines = DaemonState.recent.value
+        val modeTag = if (DaemonState.backgroundCapable.value) "后台全局" else "前台模式"
         val body = if (lines.isEmpty()) {
-            "还没有同步过内容"
+            "$modeTag · 剪贴板与隔空投送就绪"
         } else {
-            lines.joinToString("\n") { "${it.direction} · ${it.time}\n${it.preview}" }
+            lines.take(3).joinToString("\n") { "${it.direction} · ${it.time}  ${it.preview}" }
         }
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("NXLink · $stateText")
             .setContentText(body.substringBefore("\n"))
             .setStyle(Notification.BigTextStyle().bigText(body))
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentIntent(openIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .build()
     }
 
-    private fun recordClip(direction: String, text: String) {
+    private fun notifyAirDropReceived(fileName: String, mimeType: String, savedUri: Uri?, isClipImage: Boolean) {
+        val contentIntent = if (savedUri != null) {
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(savedUri, mimeType)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            PendingIntent.getActivity(
+                this,
+                airdropNotifySeq,
+                viewIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        } else null
+
+        val title = if (isClipImage) "已收到 Mac 剪贴板图片" else "隔空投送已接收"
+        val sub = if (mimeType.startsWith("image/")) "$fileName · 已存入相册 NXLink" else "$fileName · 已存入下载/NXLink"
+        val notif = Notification.Builder(this, AIRDROP_CHANNEL_ID)
+            .setContentTitle(title)
+            .setContentText(sub)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setAutoCancel(true)
+            .apply { if (contentIntent != null) setContentIntent(contentIntent) }
+            .build()
+        runCatching { notificationManager.notify(AIRDROP_NOTIFY_BASE + (airdropNotifySeq++ % 20), notif) }
+    }
+
+    private fun recordClip(direction: String, text: String, isFile: Boolean) {
         val entry = RecentClip(
             direction = direction,
             preview = previewOf(text),
-            time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+            fullText = if (isFile) null else text,
+            time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date()),
+            isFile = isFile
         )
-        DaemonState.recent.value = (listOf(entry) + DaemonState.recent.value).take(3)
+        DaemonState.recent.value = (listOf(entry) + DaemonState.recent.value).take(8)
         DaemonState.lastPreview.value = entry.preview
         DaemonState.lastDirection.value = direction
         DaemonState.lastSync.value = entry.time
@@ -281,15 +458,13 @@ class NXLinkDaemonService : Service() {
 
     private fun previewOf(text: String): String {
         var flat = text.replace("\r", " ").replace("\n", " ")
-        flat = flat.replace(Regex("```+"), " ")
-        flat = flat.replace(Regex("[`*_#>~]+"), "")
         flat = flat.replace(Regex("\\s+"), " ").trim()
-        return if (flat.length <= 26) flat else flat.take(26) + "…"
+        return if (flat.length <= 42) flat else flat.take(42) + "…"
     }
 
-    private fun notify(text: String) {
+    private fun notifyDaemon(text: String) {
         runCatching {
-            notificationManager.notify(NOTIFICATION_ID, buildNotification(text))
+            notificationManager.notify(NOTIFICATION_ID, buildDaemonNotification(text))
         }
     }
 }

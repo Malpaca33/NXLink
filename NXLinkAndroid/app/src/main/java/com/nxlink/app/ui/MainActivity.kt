@@ -1,17 +1,39 @@
 package com.nxlink.app.ui
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +42,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -28,17 +51,22 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -50,9 +78,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -65,47 +97,98 @@ import com.nxlink.app.protocol.CryptoEngine
 import com.nxlink.app.service.DaemonState
 import com.nxlink.app.service.NXLinkDaemonService
 import com.nxlink.app.service.NXLinkPrefs
+import com.nxlink.app.service.RecentClip
+import com.nxlink.app.transfer.TransferProgress
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private val BrandBlue = Color(0xFF0B2C86)
-private val PageBackground = Color(0xFFF4F6FB)
-private val InkPrimary = Color(0xFF161D2B)
-private val InkSecondary = Color(0xFF6E7789)
-private val OkGreen = Color(0xFF1FA463)
-private val WarnOrange = Color(0xFFB87400)
-private val CardWhite = Color.White
-private val SoftButton = Color(0xFFE8ECF4)
+private data class ApplePalette(
+    val canvas: Color,
+    val card: Color,
+    val cardSubtle: Color,
+    val border: Color,
+    val inkPrimary: Color,
+    val inkSecondary: Color,
+    val accent: Color,
+    val green: Color,
+    val amber: Color,
+    val divider: Color
+)
+
+private val LightPalette = ApplePalette(
+    canvas = Color(0xFFF2F2F7),
+    card = Color(0xFFFFFFFF),
+    cardSubtle = Color(0xFFE9E9EE),
+    border = Color(0x12000000),
+    inkPrimary = Color(0xFF1C1C1E),
+    inkSecondary = Color(0xFF6E6E73),
+    accent = Color(0xFF007AFF),
+    green = Color(0xFF34C759),
+    amber = Color(0xFFFF9500),
+    divider = Color(0x14000000)
+)
+
+private val DarkPalette = ApplePalette(
+    canvas = Color(0xFF000000),
+    card = Color(0xFF1C1C1E),
+    cardSubtle = Color(0xFF2C2C2E),
+    border = Color(0x1AFFFFFF),
+    inkPrimary = Color(0xFFF2F2F7),
+    inkSecondary = Color(0xFF98989D),
+    accent = Color(0xFF0A84FF),
+    green = Color(0xFF30D158),
+    amber = Color(0xFFFF9F0A),
+    divider = Color(0x1FFFFFFF)
+)
 
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         setContent {
+            val dark = isSystemInDarkTheme()
+            val palette = if (dark) DarkPalette else LightPalette
             MaterialTheme(
-                colorScheme = lightColorScheme(
-                    primary = BrandBlue,
-                    background = PageBackground,
-                    surface = CardWhite
-                )
+                colorScheme = if (dark) {
+                    darkColorScheme(
+                        primary = palette.accent,
+                        background = palette.canvas,
+                        surface = palette.card
+                    )
+                } else {
+                    lightColorScheme(
+                        primary = palette.accent,
+                        background = palette.canvas,
+                        surface = palette.card
+                    )
+                }
             ) {
-                HomeScreen()
+                HomeScreen(palette)
             }
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun HomeScreen() {
+private fun HomeScreen(p: ApplePalette) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
     val state by DaemonState.state.collectAsState()
+    val peerName by DaemonState.peerName.collectAsState()
     val recent by DaemonState.recent.collectAsState()
+    val bgCapable by DaemonState.backgroundCapable.collectAsState()
+    val transfer by DaemonState.transfer.collectAsState()
 
-    var bluetoothOn by remember { mutableStateOf(false) }
+    var bluetoothOn by remember { mutableStateOf(true) }
+    var shizukuRunning by remember { mutableStateOf(false) }
+    var shizukuAuthed by remember { mutableStateOf(false) }
+    var batteryWhitelisted by remember { mutableStateOf(true) }
     var showSettings by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf<String?>(null) }
+    var toast by remember { mutableStateOf<String?>(null) }
 
     val permissions = remember {
         arrayOf(
@@ -121,254 +204,825 @@ private fun HomeScreen() {
     val bluetoothLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { }
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            NXLinkDaemonService.sendUris(context, uris)
+            toast = if (uris.size == 1) "正在隔空投送到 Mac" else "正在投送 ${uris.size} 项到 Mac"
+        }
+    }
 
     val missingPermission = permissions.any {
         context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
     }
-    val hasCode = CryptoEngine.isMasterKeyValid(NXLinkPrefs.masterKeyB64(context) ?: "")
+    var hasCode by remember {
+        mutableStateOf(CryptoEngine.isMasterKeyValid(NXLinkPrefs.masterKeyB64(context) ?: ""))
+    }
 
     LaunchedEffect(Unit) {
         if (missingPermission) permissionLauncher.launch(permissions)
     }
+
     LaunchedEffect(Unit) {
-        val manager = context.getSystemService(BluetoothManager::class.java)
+        val btManager = context.getSystemService(BluetoothManager::class.java)
+        val pm = context.getSystemService(PowerManager::class.java)
         while (true) {
-            bluetoothOn = manager?.adapter?.isEnabled == true
-            delay(1000)
-        }
-    }
-    LaunchedEffect(hasCode) {
-        if (!hasCode) showSettings = true
-    }
-    LaunchedEffect(Unit) {
-        if (ShizukuBridge.isRunning() && !ShizukuBridge.isAuthorized()) {
-            delay(800)
-            ShizukuBridge.requestPermission()
-        }
-    }
-    LaunchedEffect(message) {
-        if (message != null) {
-            delay(2000)
-            message = null
+            bluetoothOn = btManager?.adapter?.isEnabled == true
+            shizukuRunning = ShizukuBridge.isRunning()
+            shizukuAuthed = ShizukuBridge.isAuthorized()
+            batteryWhitelisted = pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true
+            hasCode = CryptoEngine.isMasterKeyValid(NXLinkPrefs.masterKeyB64(context) ?: "")
+            delay(1200)
         }
     }
 
-    val primaryLabel = when {
-        missingPermission -> "去允许"
-        !bluetoothOn -> "打开蓝牙"
-        !hasCode -> "填写配对码"
-        NXLinkDaemonService.isRunning -> "暂停同步"
-        else -> "开启同步"
+    LaunchedEffect(toast) {
+        if (toast != null) {
+            delay(2200)
+            toast = null
+        }
     }
-    val caption = when {
-        missingPermission -> "还差一步：允许蓝牙和通知"
-        !bluetoothOn -> "还差一步：把蓝牙打开"
-        !hasCode -> "还差一步：填电脑上的配对码"
-        state == LinkState.ACTIVE -> "两边复制的内容会自动同步"
+
+    val isRunning = NXLinkDaemonService.isRunning || state != LinkState.IDLE
+    val heroTitle = when {
+        missingPermission -> "需要开启权限"
+        !bluetoothOn -> "蓝牙未开启"
+        !hasCode -> "等待配对"
+        state == LinkState.ACTIVE -> peerName?.let { "已连接 · $it" } ?: "已连接到 Mac"
+        else -> state.label
+    }
+    val heroSubtitle = when {
+        missingPermission -> "允许蓝牙与通知后即可近场直连"
+        !bluetoothOn -> "打开蓝牙即可自动发现附近的 Mac"
+        !hasCode -> "粘贴 Mac 端配对码即可完成绑定"
+        state == LinkState.ACTIVE -> if (bgCapable) "后台全局同步与隔空投送已就绪" else "前台同步与隔空投送已就绪"
         else -> state.hint
     }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .statusBarsPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 18.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+            .background(p.canvas)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Image(
-                painter = painterResource(R.drawable.ic_launcher_foreground),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-            )
-            Spacer(Modifier.width(10.dp))
-            Text("NXLink", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = InkPrimary)
-            Spacer(Modifier.weight(1f))
-            TextButton(onClick = { showSettings = true }) {
-                Text("设置", fontSize = 13.sp, color = InkSecondary)
-            }
-        }
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = CardWhite)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+            // Top Bar
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(statusColor(state))
-                    )
-                    Spacer(Modifier.width(8.dp))
+                Image(
+                    painter = painterResource(R.drawable.ic_nxlink_apple),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = "NXLink",
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.4).sp,
+                    color = p.inkPrimary
+                )
+                Spacer(Modifier.weight(1f))
+                Surface(
+                    onClick = { showSettings = true },
+                    shape = CircleShape,
+                    color = p.card,
+                    border = BorderStroke(0.5.dp, p.border)
+                ) {
                     Text(
-                        text = state.label,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = InkPrimary
+                        text = "设置",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = p.inkPrimary,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
                     )
                 }
-                Text(caption, fontSize = 13.sp, color = InkSecondary)
+            }
 
-                if (recent.isNotEmpty()) {
-                    HorizontalDivider(color = Color(0xFFEFF1F6))
-                    recent.take(3).forEach { clip ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+            // Continuity Hero Card
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(24.dp),
+                color = p.card,
+                border = BorderStroke(0.5.dp, p.border)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(22.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        StatusPulseOrb(state = state, palette = p)
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = clip.direction,
-                                fontSize = 12.sp,
-                                color = InkSecondary,
-                                modifier = Modifier.width(64.dp)
-                            )
-                            Text(
-                                text = clip.preview,
-                                fontSize = 13.sp,
-                                color = InkPrimary,
+                                text = heroTitle,
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = p.inkPrimary,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
+                                overflow = TextOverflow.Ellipsis
                             )
-                            Spacer(Modifier.width(8.dp))
-                            Text(clip.time, fontSize = 12.sp, color = InkSecondary)
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = heroSubtitle,
+                                fontSize = 13.sp,
+                                color = p.inkSecondary
+                            )
+                        }
+                    }
+
+                    // Mode badges
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val modeTint = if (bgCapable || shizukuAuthed) p.green else p.amber
+                        StatusPill(
+                            text = if (bgCapable || shizukuAuthed) "后台全局同步" else "仅前台模式",
+                            tint = modeTint,
+                            onClick = if (!shizukuAuthed && shizukuRunning) {
+                                { ShizukuBridge.requestPermission() }
+                            } else null
+                        )
+                        StatusPill(
+                            text = "端到端加密",
+                            tint = p.accent
+                        )
+                    }
+
+                    val primaryBtnColor by animateColorAsState(
+                        targetValue = if (isRunning) p.cardSubtle else p.accent,
+                        animationSpec = tween(240),
+                        label = "primaryBtnBg"
+                    )
+                    val primaryBtnText = when {
+                        missingPermission -> "允许权限"
+                        !bluetoothOn -> "开启蓝牙"
+                        !hasCode -> "填写配对码"
+                        isRunning -> "暂停同步"
+                        else -> "开启同步"
+                    }
+
+                    Button(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            when {
+                                missingPermission -> permissionLauncher.launch(permissions)
+                                !bluetoothOn -> runCatching {
+                                    bluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                                }
+                                !hasCode -> showSettings = true
+                                isRunning -> {
+                                    NXLinkDaemonService.stop(context)
+                                    toast = "同步已暂停"
+                                }
+                                else -> {
+                                    NXLinkDaemonService.start(context)
+                                    toast = "正在寻找附近的 Mac"
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = primaryBtnColor,
+                            contentColor = if (isRunning) p.inkPrimary else Color.White
+                        ),
+                        elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
+                    ) {
+                        Text(
+                            text = primaryBtnText,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            // Live AirDrop Transfer Progress
+            AnimatedVisibility(
+                visible = transfer != null,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                transfer?.let { TransferCard(it, p) }
+            }
+
+            // Quick Actions (AirDrop + Push Clipboard)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                ActionTile(
+                    modifier = Modifier.weight(1f),
+                    title = "隔空投送",
+                    subtitle = "发照片与文件到 Mac",
+                    accent = p.accent,
+                    palette = p,
+                    enabled = state == LinkState.ACTIVE,
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        filePickerLauncher.launch(arrayOf("*/*"))
+                    }
+                )
+                ActionTile(
+                    modifier = Modifier.weight(1f),
+                    title = "推送剪贴板",
+                    subtitle = "立刻发当前文本",
+                    accent = p.green,
+                    palette = p,
+                    enabled = state == LinkState.ACTIVE,
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        NXLinkDaemonService.sendCurrentClipboardNow(context)
+                        toast = "已推送当前剪贴板"
+                    }
+                )
+            }
+
+            // Actionable Setup Banner (only if Shizuku or Battery needs 1-tap fix)
+            val needShizukuAuth = shizukuRunning && !shizukuAuthed
+            val needBattery = !batteryWhitelisted
+            if (needShizukuAuth || needBattery) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    color = p.card,
+                    border = BorderStroke(0.5.dp, p.border)
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        if (needShizukuAuth) {
+                            ChecklistRow(
+                                title = "开启后台全局剪贴板",
+                                subtitle = "允许 Shizuku 授权，切到微信也能自动同步",
+                                actionLabel = "授权",
+                                palette = p,
+                                onClick = { ShizukuBridge.requestPermission() }
+                            )
+                        }
+                        if (needShizukuAuth && needBattery) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(horizontal = 18.dp),
+                                color = p.divider
+                            )
+                        }
+                        if (needBattery) {
+                            ChecklistRow(
+                                title = "加入电池白名单",
+                                subtitle = "避免锁屏后系统休眠中断连接",
+                                actionLabel = "去设置",
+                                palette = p,
+                                onClick = {
+                                    @SuppressLint("BatteryLife")
+                                    val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                        data = Uri.parse("package:${context.packageName}")
+                                    }
+                                    runCatching { context.startActivity(i) }
+                                }
+                            )
                         }
                     }
                 }
             }
-        }
 
-        Button(
-            onClick = {
-                when {
-                    missingPermission -> permissionLauncher.launch(permissions)
-                    !bluetoothOn -> runCatching {
-                        bluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
-                    }
-                    !hasCode -> showSettings = true
-                    NXLinkDaemonService.isRunning -> {
-                        NXLinkDaemonService.stop(context)
-                        message = "已暂停"
-                    }
-                    else -> {
-                        NXLinkDaemonService.start(context)
-                        message = "正在连接"
+            // Recent Synced History
+            if (recent.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "最近同步",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = p.inkSecondary,
+                        modifier = Modifier.padding(start = 6.dp)
+                    )
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(20.dp),
+                        color = p.card,
+                        border = BorderStroke(0.5.dp, p.border)
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            recent.take(6).forEachIndexed { idx, clip ->
+                                RecentClipRow(
+                                    clip = clip,
+                                    palette = p,
+                                    onTap = {
+                                        val copyText = clip.fullText
+                                        if (!copyText.isNullOrEmpty()) {
+                                            val cm = context.getSystemService(ClipboardManager::class.java)
+                                            cm?.setPrimaryClip(ClipData.newPlainText("NXLink", copyText))
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            toast = "已复制到剪贴板"
+                                        }
+                                    }
+                                )
+                                if (idx < recent.take(6).lastIndex) {
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(horizontal = 18.dp),
+                                        color = p.divider
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(50.dp),
-            shape = RoundedCornerShape(14.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = if (NXLinkDaemonService.isRunning) SoftButton else BrandBlue,
-                contentColor = if (NXLinkDaemonService.isRunning) InkPrimary else Color.White
-            )
-        ) {
-            Text(primaryLabel, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            }
+
+            Spacer(Modifier.height(16.dp))
         }
 
-        message?.let {
-            Text(it, fontSize = 12.sp, color = OkGreen, modifier = Modifier.padding(start = 4.dp))
+        // Floating Apple Pill Toast
+        AnimatedVisibility(
+            visible = toast != null,
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut() + shrinkVertically(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 24.dp)
+        ) {
+            toast?.let { msg ->
+                Surface(
+                    shape = CircleShape,
+                    color = p.inkPrimary,
+                    shadowElevation = 6.dp
+                ) {
+                    Text(
+                        text = msg,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = p.card,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
+                    )
+                }
+            }
         }
     }
 
     if (showSettings) {
-        SettingsDialog(
+        SettingsBottomSheet(
+            palette = p,
             onDismiss = { showSettings = false },
-            onReconnect = {
+            onSavedAndReconnect = {
+                showSettings = false
                 NXLinkDaemonService.stop(context)
                 scope.launch {
-                    delay(300)
+                    delay(350)
                     NXLinkDaemonService.start(context)
                 }
-                showSettings = false
-                message = "正在重连"
+                toast = "已保存，正在重新连接"
             }
         )
     }
 }
 
 @Composable
-private fun SettingsDialog(onDismiss: () -> Unit, onReconnect: () -> Unit) {
-    val context = LocalContext.current
-    var code by remember { mutableStateOf(NXLinkPrefs.masterKeyB64(context) ?: "") }
-    var feedback by remember { mutableStateOf<String?>(null) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("设置") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("配对码", fontSize = 13.sp, color = InkSecondary)
-                OutlinedTextField(
-                    value = code,
-                    onValueChange = { code = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    maxLines = 3,
-                    shape = RoundedCornerShape(12.dp)
-                )
-                Text(
-                    "在电脑的 Lainux 菜单里点「复制配对码」，粘贴到这里，只需一次。",
-                    fontSize = 12.sp,
-                    color = InkSecondary
-                )
-                feedback?.let { Text(it, fontSize = 12.sp, color = WarnOrange) }
-                TextButton(
-                    onClick = {
-                        if (NXLinkDaemonService.isRunning) {
-                            NXLinkDaemonService.stop(context)
-                        }
-                        code = ""
-                        feedback = "已清空，请重新粘贴"
-                    }
-                ) { Text("清空配对码", fontSize = 12.sp) }
-                Text(
-                    "重新连接",
-                    fontSize = 13.sp,
-                    color = BrandBlue,
-                    modifier = Modifier.padding(top = 4.dp)
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val trimmed = code.trim()
-                    if (!CryptoEngine.isMasterKeyValid(trimmed)) {
-                        feedback = "这串配对码不完整"
-                    } else {
-                        NXLinkPrefs.saveMasterKey(context, trimmed)
-                        onDismiss()
-                    }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = BrandBlue)
-            ) { Text("保存") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("关闭") }
-        }
+private fun StatusPulseOrb(state: LinkState, palette: ApplePalette) {
+    val activeColor = when (state) {
+        LinkState.ACTIVE -> palette.green
+        LinkState.SCANNING, LinkState.CONNECTING, LinkState.HANDSHAKING -> palette.accent
+        LinkState.ERROR -> palette.amber
+        else -> palette.inkSecondary.copy(alpha = 0.45f)
+    }
+    val pulsing = state == LinkState.SCANNING || state == LinkState.CONNECTING || state == LinkState.HANDSHAKING || state == LinkState.ACTIVE
+    val infinite = rememberInfiniteTransition(label = "orb")
+    val pulseScale by infinite.animateFloat(
+        initialValue = 1.0f,
+        targetValue = if (state == LinkState.ACTIVE) 1.32f else 1.55f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(if (state == LinkState.ACTIVE) 2200 else 1300, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "scale"
     )
+    val pulseAlpha by infinite.animateFloat(
+        initialValue = 0.36f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(if (state == LinkState.ACTIVE) 2200 else 1300, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "alpha"
+    )
+
+    Box(
+        modifier = Modifier.size(46.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        if (pulsing) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .scale(pulseScale)
+                    .clip(CircleShape)
+                    .background(activeColor.copy(alpha = pulseAlpha))
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(
+                    Brush.linearGradient(
+                        listOf(activeColor.copy(alpha = 0.22f), activeColor.copy(alpha = 0.10f))
+                    )
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(12.dp)
+                    .clip(CircleShape)
+                    .background(activeColor)
+            )
+        }
+    }
 }
 
-private fun statusColor(state: LinkState): Color = when (state) {
-    LinkState.ACTIVE -> OkGreen
-    LinkState.SCANNING, LinkState.CONNECTING, LinkState.HANDSHAKING -> Color(0xFFE0A000)
-    LinkState.ERROR -> WarnOrange
-    else -> Color(0xFFB9C0CE)
+@Composable
+private fun StatusPill(text: String, tint: Color, onClick: (() -> Unit)? = null) {
+    Surface(
+        modifier = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier,
+        shape = CircleShape,
+        color = tint.copy(alpha = 0.13f)
+    ) {
+        Text(
+            text = text,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = tint,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+        )
+    }
+}
+
+@Composable
+private fun ActionTile(
+    modifier: Modifier,
+    title: String,
+    subtitle: String,
+    accent: Color,
+    palette: ApplePalette,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val alpha = if (enabled) 1f else 0.48f
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier,
+        shape = RoundedCornerShape(20.dp),
+        color = palette.card,
+        border = BorderStroke(0.5.dp, palette.border)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(accent.copy(alpha = alpha))
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = title,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.inkPrimary.copy(alpha = alpha)
+            )
+            Text(
+                text = subtitle,
+                fontSize = 12.sp,
+                color = palette.inkSecondary.copy(alpha = alpha),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun TransferCard(progress: TransferProgress, p: ApplePalette) {
+    val barColor = when {
+        progress.error != null -> p.amber
+        progress.completed -> p.green
+        else -> p.accent
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = p.card,
+        border = BorderStroke(0.5.dp, p.border)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = progress.error ?: progress.title,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = p.inkPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.width(8.dp))
+                StatusPill(text = progress.transport, tint = barColor)
+            }
+            LinearProgressIndicator(
+                progress = { progress.progress.coerceIn(0f, 1f) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(CircleShape),
+                color = barColor,
+                trackColor = p.cardSubtle
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChecklistRow(
+    title: String,
+    subtitle: String,
+    actionLabel: String,
+    palette: ApplePalette,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = palette.inkPrimary)
+            Spacer(Modifier.height(2.dp))
+            Text(subtitle, fontSize = 12.sp, color = palette.inkSecondary)
+        }
+        Spacer(Modifier.width(12.dp))
+        Surface(
+            shape = CircleShape,
+            color = palette.accent.copy(alpha = 0.14f)
+        ) {
+            Text(
+                text = actionLabel,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.accent,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun RecentClipRow(clip: RecentClip, palette: ApplePalette, onTap: () -> Unit) {
+    val fromMac = clip.direction.contains("Mac") && clip.direction.startsWith("来自")
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = !clip.isFile && !clip.fullText.isNullOrEmpty(), onClick = onTap)
+            .padding(horizontal = 18.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Surface(
+            shape = RoundedCornerShape(6.dp),
+            color = if (fromMac) palette.accent.copy(alpha = 0.12f) else palette.cardSubtle
+        ) {
+            Text(
+                text = if (fromMac) "Mac" else "本机",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (fromMac) palette.accent else palette.inkSecondary,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text = clip.preview,
+            fontSize = 14.sp,
+            color = palette.inkPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text = clip.time,
+            fontSize = 12.sp,
+            color = palette.inkSecondary
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SettingsBottomSheet(
+    palette: ApplePalette,
+    onDismiss: () -> Unit,
+    onSavedAndReconnect: () -> Unit
+) {
+    val context = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var code by remember { mutableStateOf(NXLinkPrefs.masterKeyB64(context) ?: "") }
+    var pauseScreenOff by remember { mutableStateOf(NXLinkPrefs.pauseWhenScreenOff(context)) }
+    var skipSensitive by remember { mutableStateOf(NXLinkPrefs.skipSensitive(context)) }
+    var feedback by remember { mutableStateOf<String?>(null) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = palette.card,
+        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 22.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Text(
+                text = "同步设置",
+                fontSize = 19.sp,
+                fontWeight = FontWeight.Bold,
+                color = palette.inkPrimary
+            )
+
+            SettingSwitchRow(
+                title = "熄屏暂停同步",
+                subtitle = "锁屏后停止轮询剪贴板，省电且防误触",
+                checked = pauseScreenOff,
+                palette = palette,
+                onCheckedChange = {
+                    pauseScreenOff = it
+                    NXLinkPrefs.setPauseWhenScreenOff(context, it)
+                }
+            )
+
+            HorizontalDivider(color = palette.divider)
+
+            SettingSwitchRow(
+                title = "跳过敏感内容",
+                subtitle = "自动忽略密码管理器标记的敏感条目",
+                checked = skipSensitive,
+                palette = palette,
+                onCheckedChange = {
+                    skipSensitive = it
+                    NXLinkPrefs.setSkipSensitive(context, it)
+                }
+            )
+
+            HorizontalDivider(color = palette.divider)
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Mac 配对码",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.inkPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = {
+                            val cm = context.getSystemService(ClipboardManager::class.java)
+                            val pasted = cm?.primaryClip?.takeIf { it.itemCount > 0 }
+                                ?.getItemAt(0)?.text?.toString()?.trim()
+                            if (!pasted.isNullOrEmpty()) {
+                                code = pasted
+                                feedback = null
+                            }
+                        }
+                    ) {
+                        Text("从剪贴板粘贴", fontSize = 13.sp, color = palette.accent)
+                    }
+                }
+                OutlinedTextField(
+                    value = code,
+                    onValueChange = {
+                        code = it
+                        feedback = null
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLines = 2,
+                    shape = RoundedCornerShape(14.dp)
+                )
+                feedback?.let {
+                    Text(it, fontSize = 12.sp, color = palette.amber)
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Button(
+                    onClick = {
+                        NXLinkPrefs.clearMasterKey(context)
+                        if (NXLinkDaemonService.isRunning) NXLinkDaemonService.stop(context)
+                        code = ""
+                        feedback = "已清空配对码"
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.cardSubtle,
+                        contentColor = palette.inkPrimary
+                    ),
+                    elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
+                ) {
+                    Text("清空", fontWeight = FontWeight.Medium)
+                }
+                Button(
+                    onClick = {
+                        val trimmed = code.trim()
+                        if (!CryptoEngine.isMasterKeyValid(trimmed)) {
+                            feedback = "配对码格式不完整"
+                        } else {
+                            NXLinkPrefs.saveMasterKey(context, trimmed)
+                            onSavedAndReconnect()
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(2f)
+                        .height(48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.accent,
+                        contentColor = Color.White
+                    ),
+                    elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
+                ) {
+                    Text("保存并重连", fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+        }
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    palette: ApplePalette,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = palette.inkPrimary)
+            Spacer(Modifier.height(2.dp))
+            Text(subtitle, fontSize = 12.sp, color = palette.inkSecondary)
+        }
+        Spacer(Modifier.width(12.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = palette.green
+            )
+        )
+    }
 }

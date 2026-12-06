@@ -30,6 +30,11 @@ import com.nxlink.app.protocol.NXFrame
 import com.nxlink.app.protocol.NXLinkProtocol
 import com.nxlink.app.protocol.NXProtocolException
 import com.nxlink.app.protocol.PingPongMessage
+import com.nxlink.app.protocol.StreamAckMessage
+import com.nxlink.app.protocol.StreamChunkCodec
+import com.nxlink.app.protocol.StreamChunkSlice
+import com.nxlink.app.protocol.TransferDecisionMessage
+import com.nxlink.app.protocol.TransferOfferMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -59,27 +64,33 @@ class BleProximityClient(
     interface Listener {
         fun onStateChanged(state: LinkState)
         fun onRssiChanged(smoothedRssi: Int)
-        fun onClipReceived(text: String)
+        fun onClipReceived(text: String, timestampMs: Long)
         fun onPeerVerified(peerName: String, peerDeviceId: String)
+        fun onTransferOffer(offer: TransferOfferMessage) {}
+        fun onTransferDecision(decision: TransferDecisionMessage) {}
+        fun onStreamChunk(slice: StreamChunkSlice) {}
+        fun onStreamAck(ack: StreamAckMessage) {}
         fun onLog(message: String)
     }
 
     enum class LinkState(val label: String, val hint: String) {
-        IDLE("还没开启", "点下面的按钮开始"),
-        SCANNING("正在找你的电脑…", "把手机放到电脑旁边，等几秒"),
-        CONNECTING("正在连接…", "马上就好"),
-        HANDSHAKING("正在核对身份…", "第一次连接会慢一点"),
-        ACTIVE("已连上，就在旁边", "两边复制的内容会自动同步"),
-        STANDBY("手机离得有点远", "拿近一点，会自动重新连上"),
-        ERROR("连接出了点问题", "看看蓝牙开没开，再试一次")
+        IDLE("未开启", "点下方按钮开启近场同步"),
+        SCANNING("正在寻找附近的 Mac…", "将手机靠近 Mac，自动建立加密直连"),
+        CONNECTING("正在建立连接…", "即将就绪"),
+        HANDSHAKING("正在验证设备身份…", "端到端密钥协商中"),
+        ACTIVE("已连接", "剪贴板与隔空投送已就绪"),
+        STANDBY("已进入近场待机", "靠近 Mac 后自动恢复连接"),
+        ERROR("蓝牙未就绪", "请确认手机与 Mac 蓝牙均已开启")
     }
 
     private companion object {
         const val TAG = "NXLinkBLE"
-        const val SCAN_FALLBACK_MS = 25_000L
-        const val GATT_TIMEOUT_MS = 12_000L
-        const val RECONNECT_BASE_MS = 2_000L
-        const val RECONNECT_MAX_MS = 30_000L
+        const val SCAN_FALLBACK_MS = 18_000L
+        const val GATT_TIMEOUT_MS = 10_000L
+        const val L2CAP_CONNECT_TIMEOUT_MS = 10_000L
+        const val HANDSHAKE_TIMEOUT_MS = 10_000L
+        const val RECONNECT_BASE_MS = 1_500L
+        const val RECONNECT_MAX_MS = 20_000L
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -94,6 +105,7 @@ class BleProximityClient(
     @Volatile private var smoothedRssi: Float? = null
     @Volatile private var lastInboundAt: Long = 0L
     @Volatile private var pendingAndroidNonce: ByteArray? = null
+    @Volatile private var stagedText: String? = null
     @Volatile private var running = false
     @Volatile private var scanActive = false
     @Volatile private var sawScanResult = false
@@ -105,12 +117,14 @@ class BleProximityClient(
     private var gattHolder: BluetoothGatt? = null
     private var sessionJob: Job? = null
     private var heartbeatJob: Job? = null
+    private var handshakeTimeoutJob: Job? = null
     private var scanFallbackJob: Job? = null
     private var useServiceFilter = true
     private var receiverRegistered = false
 
     val currentState: LinkState get() = state
 
+    fun activeSessionKey(): ByteArray? = sessionKey?.copyOf()
 
     fun start() {
         if (running) return
@@ -132,16 +146,20 @@ class BleProximityClient(
         closeSocketQuietly()
         heartbeatJob?.cancel()
         heartbeatJob = null
+        handshakeTimeoutJob?.cancel()
+        handshakeTimeoutJob = null
         sessionJob?.cancel()
         sessionJob = null
         sessionKey = null
+        stagedText = null
         setState(LinkState.IDLE)
         log("近场客户端已停止")
     }
 
     fun sendText(text: String) {
         if (state != LinkState.ACTIVE) {
-            log("尚未进入 ACTIVE，文本暂不外发")
+            stagedText = text
+            log("连接恢复中，已暂存最新文本待自动补发")
             return
         }
         scope.launch {
@@ -153,10 +171,32 @@ class BleProximityClient(
             }
             if (writeFrame(FrameType.CLIP_INLINE, message.toJsonBytes())) {
                 log("已发送剪贴板文本 ${message.text.toByteArray(Charsets.UTF_8).size} 字节")
+            } else {
+                stagedText = text
             }
         }
     }
 
+    suspend fun sendTransferOffer(offer: TransferOfferMessage): Boolean {
+        if (state != LinkState.ACTIVE) return false
+        return writeFrame(FrameType.TRANSFER_OFFER, offer.toJsonBytes())
+    }
+
+    suspend fun sendTransferDecision(decision: TransferDecisionMessage): Boolean {
+        if (state != LinkState.ACTIVE) return false
+        return writeFrame(FrameType.TRANSFER_DECISION, decision.toJsonBytes())
+    }
+
+    suspend fun sendStreamChunk(transferId: String, fileIndex: Int, chunkIndex: Int, bytes: ByteArray): Boolean {
+        if (state != LinkState.ACTIVE) return false
+        val encoded = StreamChunkCodec.encode(transferId, fileIndex, chunkIndex, bytes)
+        return writeFrame(FrameType.STREAM_CHUNK, encoded)
+    }
+
+    suspend fun sendStreamAck(ack: StreamAckMessage): Boolean {
+        if (state != LinkState.ACTIVE) return false
+        return writeFrame(FrameType.STREAM_ACK, ack.toJsonBytes())
+    }
 
     @SuppressLint("MissingPermission")
     private fun beginScan(lowPower: Boolean) {
@@ -189,7 +229,7 @@ class BleProximityClient(
             scanner?.startScan(filters, settings, scanCallback)
             scanActive = true
             setState(if (lowPower) LinkState.STANDBY else LinkState.SCANNING)
-            log("开始扫描（${if (lowPower) "低占空比" else "高占空比"}${if (useServiceFilter) "" else "·无过滤回退"}）")
+            log("开始扫描（${if (lowPower) "低功耗" else "快速发现"}${if (useServiceFilter) "" else "·兼容模式"}）")
         } catch (error: SecurityException) {
             setState(LinkState.ERROR)
             log("缺少蓝牙扫描权限：${error.message}")
@@ -201,7 +241,7 @@ class BleProximityClient(
             scanFallbackJob = scope.launch {
                 delay(SCAN_FALLBACK_MS)
                 if (running && !sawScanResult && scanActive) {
-                    log("25s 未发现目标，切换无过滤扫描")
+                    log("18s 未发现目标，切换兼容扫描")
                     useServiceFilter = false
                     beginScan(lowPower = state == LinkState.STANDBY)
                 }
@@ -217,11 +257,7 @@ class BleProximityClient(
         val activeScanner = scanner
         scanner = null
         if (activeScanner != null) {
-            try {
-                activeScanner.stopScan(scanCallback)
-            } catch (error: SecurityException) {
-                log("停止扫描失败：${error.message}")
-            }
+            runCatching { activeScanner.stopScan(scanCallback) }
         }
     }
 
@@ -269,8 +305,8 @@ class BleProximityClient(
                     if (farSinceMs == 0L) {
                         farSinceMs = now
                     } else if (now - farSinceMs >= NXLinkProtocol.STANDBY_HOLD_MS) {
-                        log("RSSI 连续 15s < -75dBm，进入 STANDBY 省电")
-                        closeSession("远场休眠", LinkState.STANDBY)
+                        log("信号持续减弱，进入近场待机")
+                        closeSession("远场待机", LinkState.STANDBY)
                     }
                 } else {
                     farSinceMs = 0L
@@ -281,14 +317,13 @@ class BleProximityClient(
         }
     }
 
-
     @SuppressLint("MissingPermission")
     private fun startSession(device: BluetoothDevice) {
         if (sessionJob?.isActive == true) return
 
         stopScanInternal()
         setState(LinkState.CONNECTING)
-        log("命中近场阈值，开始读取 PSM 并建立 L2CAP：${device.address}")
+        log("发现 Mac，建立加密通道：${device.address}")
 
         sessionJob = scope.launch {
             try {
@@ -296,16 +331,18 @@ class BleProximityClient(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                log("会话异常：${error.message}")
+                log("会话中断：${error.message}")
                 connectAttempt += 1
                 val backoff = min(
                     RECONNECT_MAX_MS,
-                    RECONNECT_BASE_MS shl min(connectAttempt, 4)
+                    RECONNECT_BASE_MS shl min(connectAttempt - 1, 3)
                 )
                 nextConnectAtMs = SystemClock.elapsedRealtime() + backoff
-                log("${backoff}ms 后允许重连（第 $connectAttempt 次失败）")
+                log("${backoff}ms 后自动重连（第 $connectAttempt 次）")
                 setState(LinkState.STANDBY)
             } finally {
+                handshakeTimeoutJob?.cancel()
+                handshakeTimeoutJob = null
                 closeSocketQuietly()
                 sessionKey = null
                 pendingAndroidNonce = null
@@ -316,7 +353,7 @@ class BleProximityClient(
                         setState(LinkState.STANDBY)
                     }
                     if (!scanActive) {
-                        beginScan(lowPower = true)
+                        beginScan(lowPower = false)
                     }
                 }
             }
@@ -325,19 +362,32 @@ class BleProximityClient(
 
     @SuppressLint("MissingPermission")
     private suspend fun runSession(device: BluetoothDevice) = withContext(Dispatchers.IO) {
-        val (psm, gatt) = readPsmViaGatt(device)
+        val (psm, gatt) = try {
+            readPsmViaGatt(device)
+        } catch (firstErr: IOException) {
+            if (firstErr.message?.contains("133") == true) {
+                log("遇到 GATT 133，400ms 后快速重试")
+                delay(400)
+                readPsmViaGatt(device)
+            } else {
+                throw firstErr
+            }
+        }
         gattHolder = gatt
-        log("读到 PSM=$psm（大端 2 字节），GATT 保持连接以承托 L2CAP 的 ACL")
+        log("读取到通道 PSM=$psm")
 
-        delay(250)
+        delay(200)
 
         val channel = device.createInsecureL2capChannel(psm)
         socket = channel
-        channel.connect()
-        log("L2CAP 已连接，开始三步 HELLO_AUTH")
+        withTimeout(L2CAP_CONNECT_TIMEOUT_MS) {
+            channel.connect()
+        }
+        log("L2CAP 已接通，开始双向认证")
 
         setState(LinkState.HANDSHAKING)
         lastInboundAt = SystemClock.elapsedRealtime()
+        startHandshakeTimeout()
 
         val androidNonce = CryptoEngine.randomBytes(NXLinkProtocol.HANDSHAKE_NONCE_BYTES)
         pendingAndroidNonce = androidNonce
@@ -357,74 +407,85 @@ class BleProximityClient(
         log("对端关闭 L2CAP 通道")
     }
 
-    @SuppressLint("MissingPermission")
-    private suspend fun readPsmViaGatt(device: BluetoothDevice): Pair<Int, BluetoothGatt> =
-        withTimeout(GATT_TIMEOUT_MS) {
-        suspendCancellableCoroutine<Pair<Int, BluetoothGatt>> { continuation ->
-            var gatt: BluetoothGatt? = null
-
-            val callback = object : BluetoothGattCallback() {
-                override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-                    if (newState == BluetoothProfile.STATE_CONNECTED) {
-                        g.discoverServices()
-                    } else {
-                        runCatching { g.close() }
-                        if (continuation.isActive) {
-                            continuation.resumeWithException(IOException("GATT 连接失败 status=$status"))
-                        }
-                    }
-                }
-
-                override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-                    val characteristic = g
-                        .getService(NXLinkProtocol.SERVICE_UUID)
-                        ?.getCharacteristic(NXLinkProtocol.PSM_UUID)
-                    if (status != BluetoothGatt.GATT_SUCCESS || characteristic == null) {
-                        runCatching { g.disconnect(); g.close() }
-                        if (continuation.isActive) {
-                            continuation.resumeWithException(
-                                IOException("未找到 PSM 特征（status=$status）")
-                            )
-                        }
-                        return
-                    }
-                    g.readCharacteristic(characteristic)
-                }
-
-                override fun onCharacteristicRead(
-                    g: BluetoothGatt,
-                    characteristic: BluetoothGattCharacteristic,
-                    value: ByteArray,
-                    status: Int
-                ) {
-                    if (!continuation.isActive) {
-                        runCatching { g.disconnect(); g.close() }
-                        return
-                    }
-                    if (status == BluetoothGatt.GATT_SUCCESS && value.size == 2) {
-                        val psm = ((value[0].toInt() and 0xFF) shl 8) or
-                            (value[1].toInt() and 0xFF)
-                        continuation.resume(psm to g)
-                    } else {
-                        runCatching { g.disconnect(); g.close() }
-                        continuation.resumeWithException(
-                            IOException("读取 PSM 失败 status=$status len=${value.size}")
-                        )
-                    }
-                }
-            }
-
-            gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
-            if (gatt == null) {
-                continuation.resumeWithException(IOException("connectGatt 返回 null"))
-                return@suspendCancellableCoroutine
-            }
-            continuation.invokeOnCancellation {
-                runCatching { gatt?.disconnect() }
-                runCatching { gatt?.close() }
+    private fun startHandshakeTimeout() {
+        handshakeTimeoutJob?.cancel()
+        handshakeTimeoutJob = scope.launch {
+            delay(HANDSHAKE_TIMEOUT_MS)
+            if (state == LinkState.HANDSHAKING) {
+                log("握手超时（10s），断开重试")
+                closeSocketQuietly()
             }
         }
     }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun readPsmViaGatt(device: BluetoothDevice): Pair<Int, BluetoothGatt> =
+        withTimeout(GATT_TIMEOUT_MS) {
+            suspendCancellableCoroutine<Pair<Int, BluetoothGatt>> { continuation ->
+                var gatt: BluetoothGatt? = null
+
+                val callback = object : BluetoothGattCallback() {
+                    override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+                        if (newState == BluetoothProfile.STATE_CONNECTED) {
+                            g.discoverServices()
+                        } else {
+                            runCatching { g.close() }
+                            if (continuation.isActive) {
+                                continuation.resumeWithException(IOException("GATT 连接失败 status=$status"))
+                            }
+                        }
+                    }
+
+                    override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+                        val characteristic = g
+                            .getService(NXLinkProtocol.SERVICE_UUID)
+                            ?.getCharacteristic(NXLinkProtocol.PSM_UUID)
+                        if (status != BluetoothGatt.GATT_SUCCESS || characteristic == null) {
+                            runCatching { g.disconnect(); g.close() }
+                            if (continuation.isActive) {
+                                continuation.resumeWithException(
+                                    IOException("未找到 PSM 特征（status=$status）")
+                                )
+                            }
+                            return
+                        }
+                        g.readCharacteristic(characteristic)
+                    }
+
+                    override fun onCharacteristicRead(
+                        g: BluetoothGatt,
+                        characteristic: BluetoothGattCharacteristic,
+                        value: ByteArray,
+                        status: Int
+                    ) {
+                        if (!continuation.isActive) {
+                            runCatching { g.disconnect(); g.close() }
+                            return
+                        }
+                        if (status == BluetoothGatt.GATT_SUCCESS && value.size == 2) {
+                            val psm = ((value[0].toInt() and 0xFF) shl 8) or
+                                (value[1].toInt() and 0xFF)
+                            continuation.resume(psm to g)
+                        } else {
+                            runCatching { g.disconnect(); g.close() }
+                            continuation.resumeWithException(
+                                IOException("读取 PSM 失败 status=$status len=${value.size}")
+                            )
+                        }
+                    }
+                }
+
+                gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+                if (gatt == null) {
+                    continuation.resumeWithException(IOException("connectGatt 返回 null"))
+                    return@suspendCancellableCoroutine
+                }
+                continuation.invokeOnCancellation {
+                    runCatching { gatt?.disconnect() }
+                    runCatching { gatt?.close() }
+                }
+            }
+        }
 
     private suspend fun readLoop(channel: BluetoothSocket) {
         val input = channel.inputStream
@@ -455,12 +516,30 @@ class BleProximityClient(
             FrameType.CLIP_INLINE -> {
                 val message = ClipInlineMessage.parse(plaintext)
                 if (!message.verifyIntegrity()) {
-                    log("收到文本 SHA-256 不一致，丢弃 clipId=${message.clipId}")
+                    log("收到文本 SHA-256 不一致，丢弃")
                     return
                 }
-                val bytes = message.text.toByteArray(Charsets.UTF_8).size
-                log("收到对端文本 $bytes 字节")
-                listener.onClipReceived(message.text)
+                listener.onClipReceived(message.text, message.timestampMs)
+            }
+
+            FrameType.TRANSFER_OFFER -> {
+                val offer = TransferOfferMessage.parse(plaintext)
+                listener.onTransferOffer(offer)
+            }
+
+            FrameType.TRANSFER_DECISION -> {
+                val decision = TransferDecisionMessage.parse(plaintext)
+                listener.onTransferDecision(decision)
+            }
+
+            FrameType.STREAM_CHUNK -> {
+                val slice = StreamChunkCodec.decode(plaintext)
+                listener.onStreamChunk(slice)
+            }
+
+            FrameType.STREAM_ACK -> {
+                val ack = StreamAckMessage.parse(plaintext)
+                listener.onStreamAck(ack)
             }
 
             FrameType.PING_PONG -> {
@@ -473,7 +552,7 @@ class BleProximityClient(
                 }
             }
 
-            else -> log("忽略帧 ${frame.type}（本工单未启用）")
+            else -> Unit
         }
     }
 
@@ -493,7 +572,7 @@ class BleProximityClient(
                 val received = hello.authHmacB64
                     ?: throw NXProtocolException("step2 缺少 authHmacB64")
                 if (!CryptoEngine.verifyAuthHmac(expected, received)) {
-                    throw NXProtocolException("Mac 身份校验失败（双端 masterKey 不一致？）")
+                    throw NXProtocolException("Mac 身份校验失败，请检查配对码")
                 }
 
                 sessionKey = key
@@ -508,9 +587,17 @@ class BleProximityClient(
                 )
                 writeFrame(FrameType.HELLO_AUTH, step3.toJsonBytes())
 
+                handshakeTimeoutJob?.cancel()
+                handshakeTimeoutJob = null
                 setState(LinkState.ACTIVE)
                 listener.onPeerVerified(hello.deviceName.ifEmpty { hello.deviceId }, hello.deviceId)
-                log("双向鉴别通过，进入 ACTIVE，开始剪贴板同步")
+                log("双向验证通过，进入同步就绪态")
+
+                val pending = stagedText
+                stagedText = null
+                if (!pending.isNullOrEmpty()) {
+                    sendText(pending)
+                }
             }
 
             else -> log("忽略 HELLO step=${hello.step}")
@@ -524,7 +611,7 @@ class BleProximityClient(
                 delay(NXLinkProtocol.HEARTBEAT_INTERVAL_MS)
                 val idle = SystemClock.elapsedRealtime() - lastInboundAt
                 if (idle > NXLinkProtocol.HEARTBEAT_TIMEOUT_MS) {
-                    log("心跳超时（${idle}ms 无入站数据），断开")
+                    log("心跳超时，断开重连")
                     closeSocketQuietly()
                     break
                 }
@@ -536,12 +623,11 @@ class BleProximityClient(
         }
     }
 
-
     private suspend fun writeFrame(type: FrameType, plaintext: ByteArray): Boolean =
         writeMutex.withLock {
             val output = try {
                 socket?.outputStream
-            } catch (error: IOException) {
+            } catch (_: IOException) {
                 null
             } ?: return@withLock false
 
@@ -568,9 +654,10 @@ class BleProximityClient(
             }
         }
 
-
     private fun closeSession(reason: String, next: LinkState) {
         log("关闭会话：$reason")
+        handshakeTimeoutJob?.cancel()
+        handshakeTimeoutJob = null
         closeSocketQuietly()
         heartbeatJob?.cancel()
         heartbeatJob = null
@@ -617,14 +704,13 @@ class BleProximityClient(
         listener.onLog(message)
     }
 
-
     private val adapterReceiver = object : BroadcastReceiver() {
         override fun onReceive(receiverContext: Context?, intent: Intent?) {
             if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
             when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)) {
                 BluetoothAdapter.STATE_ON -> {
                     log("蓝牙已打开，恢复扫描")
-                    if (running) beginScan(lowPower = state == LinkState.STANDBY)
+                    if (running) beginScan(lowPower = false)
                 }
 
                 BluetoothAdapter.STATE_OFF -> {

@@ -1,10 +1,14 @@
 package com.nxlink.app.clipboard
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
+import android.os.Parcel
+import android.os.PowerManager
 import android.util.Log
 import com.nxlink.app.protocol.CryptoEngine
 import com.nxlink.app.protocol.NXLinkProtocol
@@ -21,149 +25,150 @@ import rikka.shizuku.SystemServiceHelper
 
 interface ClipboardProvider {
     val backendLabel: String
-    fun start(onLocalText: (String) -> Unit)
+    val isBackgroundCapable: Boolean
+    fun start(onLocalText: (String) -> Unit, onBackendChanged: (String, Boolean) -> Unit = { _, _ -> })
     fun stop()
     fun applyRemoteText(text: String)
+    fun readCurrentText(): String?
 }
 
-class ForegroundClipboardProvider(private val context: Context) : ClipboardProvider {
-
-    override val backendLabel: String = "前台模式（仅 App 在前台时可读系统剪贴板）"
-
-    private val clipboardManager: ClipboardManager =
-        context.getSystemService(ClipboardManager::class.java)
-
-    private val handler = Handler(Looper.getMainLooper())
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val lock = Any()
-
-    private var lastAppliedSha256: String? = null
-    private var lastSentSha256: String? = null
-    private var lastObservedSha256: String? = null
-    private var pollJob: Job? = null
-    private var running = false
+class SmartClipboardProvider(
+    private val context: Context,
+    private val pauseWhenScreenOff: () -> Boolean,
+    private val skipSensitive: () -> Boolean
+) : ClipboardProvider {
 
     companion object {
         private const val TAG = "NXLinkClip"
+        private const val DESCRIPTOR = "android.content.IClipboard"
+        private const val SHELL_PACKAGE = "com.android.shell"
+        private const val EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
+        private const val TX_GET_PRIMARY_CLIP = 4
+        private const val POLL_ACTIVE_MS = 350L
+        private const val POLL_SCREEN_OFF_MS = 1500L
     }
 
-    override fun start(onLocalText: (String) -> Unit) {
+    private val clipboardManager: ClipboardManager =
+        context.getSystemService(ClipboardManager::class.java)
+    private val powerManager: PowerManager =
+        context.getSystemService(PowerManager::class.java)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lock = Any()
+
+    @Volatile private var running = false
+    @Volatile private var shizukuActive = false
+    @Volatile private var cachedBinder: IBinder? = null
+    @Volatile private var parcelVariant: Int = -1
+    @Volatile private var shizukuFailStreak = 0
+
+    private var lastAppliedSha: String? = null
+    private var lastSentSha: String? = null
+    private var lastObservedSha: String? = null
+    private var pollJob: Job? = null
+
+    override val backendLabel: String
+        get() = if (shizukuActive) "后台全局同步" else "前台模式"
+
+    override val isBackgroundCapable: Boolean
+        get() = shizukuActive
+
+    override fun start(
+        onLocalText: (String) -> Unit,
+        onBackendChanged: (String, Boolean) -> Unit
+    ) {
         if (running) return
         running = true
+        shizukuFailStreak = 0
+
+        val initialShizuku = ShizukuBridge.isAuthorized()
+        shizukuActive = initialShizuku
+        onBackendChanged(backendLabel, shizukuActive)
+
         pollJob = scope.launch {
-            while (isActive) {
-                runCatching { poll(onLocalText) }
-                    .onFailure { Log.w(TAG, "轮询剪贴板失败", it) }
-                delay(NXLinkProtocol.CLIP_POLL_INTERVAL_MS)
+            while (isActive && running) {
+                val screenOn = runCatching { powerManager.isInteractive }.getOrDefault(true)
+                if (!screenOn && pauseWhenScreenOff()) {
+                    delay(POLL_SCREEN_OFF_MS)
+                    continue
+                }
+
+                val canUseShizuku = ShizukuBridge.isAuthorized()
+                if (canUseShizuku != shizukuActive) {
+                    if (!canUseShizuku) {
+                        cachedBinder = null
+                        shizukuActive = false
+                        onBackendChanged(backendLabel, false)
+                    } else if (shizukuFailStreak < 5) {
+                        shizukuActive = true
+                        onBackendChanged(backendLabel, true)
+                    }
+                }
+
+                runCatching { pollOnce(onLocalText, onBackendChanged) }
+                    .onFailure { Log.w(TAG, "pollOnce error", it) }
+
+                delay(POLL_ACTIVE_MS)
             }
         }
-        Log.i(TAG, "剪贴板轮询已启动，间隔 ${NXLinkProtocol.CLIP_POLL_INTERVAL_MS}ms")
     }
 
     override fun stop() {
         running = false
         pollJob?.cancel()
         pollJob = null
-        Log.i(TAG, "剪贴板轮询已停止")
+        cachedBinder = null
     }
 
     override fun applyRemoteText(text: String) {
         val raw = text.toByteArray(Charsets.UTF_8)
         if (raw.isEmpty() || raw.size > NXLinkProtocol.INLINE_TEXT_LIMIT) return
-        val sha = CryptoEngine.sha256Hex(raw)
-
-        synchronized(lock) { lastAppliedSha256 = sha }
-
-        handler.post {
-            try {
-                clipboardManager.setPrimaryClip(ClipData.newPlainText("NXLink", text))
-                Log.i(TAG, "已写入本机剪贴板 ${raw.size} 字节")
-            } catch (error: Exception) {
-                Log.e(TAG, "写入剪贴板失败", error)
-            }
-        }
-    }
-
-    private fun poll(onLocalText: (String) -> Unit) {
-        if (!running) return
-        val clip = clipboardManager.primaryClip ?: return
-        if (clip.itemCount == 0) return
-        val item = clip.getItemAt(0)
-
-        if (item.text == null) return
-        val text = item.text.toString()
-        val raw = text.toByteArray(Charsets.UTF_8)
-        if (raw.isEmpty()) return
-        if (raw.size > NXLinkProtocol.INLINE_TEXT_LIMIT) {
-            Log.i(TAG, "剪贴板文本 ${raw.size} 字节超过内联上限，跳过")
-            return
-        }
-
         val sha = CryptoEngine.sha256Hex(raw)
         synchronized(lock) {
-            if (sha == lastObservedSha256) return
-            lastObservedSha256 = sha
-            if (sha == lastAppliedSha256) {
-                Log.i(TAG, "命中 lastAppliedSha256 防回环锁，丢弃")
-                return
-            }
-            if (sha == lastSentSha256) return
-            lastSentSha256 = sha
+            lastAppliedSha = sha
+            lastObservedSha = sha
         }
-        onLocalText(text)
-    }
-}
-
-
-class ShizukuClipboardProvider(private val context: Context) : ClipboardProvider {
-
-    override val backendLabel: String = "系统级（后台也能同步）"
-
-    private val clipboardManager: ClipboardManager =
-        context.getSystemService(ClipboardManager::class.java)
-    private val handler = Handler(Looper.getMainLooper())
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val lock = Any()
-
-    private var lastAppliedSha: String? = null
-    private var lastSentSha: String? = null
-    private var lastObservedSha: String? = null
-    private var job: Job? = null
-    private var readMethod: java.lang.reflect.Method? = null
-
-    override fun start(onLocalText: (String) -> Unit) {
-        if (job != null) return
-        job = scope.launch {
-            while (isActive) {
-                try {
-                    poll(onLocalText)
-                } catch (t: Throwable) {
-                    android.util.Log.e("NXLinkShizuku", "poll failed", t)
-                }
-                delay(400)
-            }
+        val clip = ClipData.newPlainText("NXLink", text)
+        mainHandler.post {
+            runCatching { clipboardManager.setPrimaryClip(clip) }
+                .onFailure { Log.w(TAG, "setPrimaryClip failed: ${it.message}") }
         }
     }
 
-    override fun stop() {
-        job?.cancel()
-        job = null
+    override fun readCurrentText(): String? {
+        val clip = readClipData() ?: return null
+        if (skipSensitive() && isClipSensitive(clip)) return null
+        if (clip.itemCount == 0) return null
+        return clip.getItemAt(0).text?.toString()?.takeIf { it.isNotEmpty() }
     }
 
-    override fun applyRemoteText(text: String) {
+    private fun pollOnce(
+        onLocalText: (String) -> Unit,
+        onBackendChanged: (String, Boolean) -> Unit
+    ) {
+        val clip = if (shizukuActive) {
+            val shizukuClip = readViaShizuku()
+            if (shizukuClip != null) {
+                shizukuFailStreak = 0
+                shizukuClip
+            } else if (!ShizukuBridge.isAuthorized()) {
+                cachedBinder = null
+                shizukuActive = false
+                onBackendChanged(backendLabel, false)
+                readViaForeground()
+            } else {
+                readViaForeground()
+            }
+        } else {
+            readViaForeground()
+        } ?: return
+
+        if (skipSensitive() && isClipSensitive(clip)) return
+        if (clip.itemCount == 0) return
+        val text = clip.getItemAt(0).text?.toString() ?: return
         val raw = text.toByteArray(Charsets.UTF_8)
         if (raw.isEmpty() || raw.size > NXLinkProtocol.INLINE_TEXT_LIMIT) return
-        val sha = CryptoEngine.sha256Hex(raw)
-        synchronized(lock) { lastAppliedSha = sha }
-        handler.post {
-            runCatching { clipboardManager.setPrimaryClip(ClipData.newPlainText("NXLink", text)) }
-        }
-    }
 
-    private fun poll(onLocalText: (String) -> Unit) {
-        val text = readClipboard() ?: return
-        val raw = text.toByteArray(Charsets.UTF_8)
-        if (raw.isEmpty() || raw.size > NXLinkProtocol.INLINE_TEXT_LIMIT) return
         val sha = CryptoEngine.sha256Hex(raw)
         synchronized(lock) {
             if (sha == lastObservedSha) return
@@ -175,50 +180,84 @@ class ShizukuClipboardProvider(private val context: Context) : ClipboardProvider
         onLocalText(text)
     }
 
-    private fun readClipboard(): String? {
-        val service = clipboardService() ?: return null
-        val method = readMethod ?: resolveReadMethod() ?: return null
-        val args = method.parameterTypes.mapIndexed { index, type ->
-            when {
-                type == String::class.java -> if (index == 0) context.packageName else null
-                type == Int::class.javaPrimitiveType -> 0
-                type == Boolean::class.javaPrimitiveType -> false
-                else -> null
+    private fun isClipSensitive(clip: ClipData): Boolean {
+        val extras = clip.description?.extras ?: return false
+        return extras.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) ||
+            extras.getBoolean(EXTRA_IS_SENSITIVE, false)
+    }
+
+    private fun readClipData(): ClipData? =
+        if (ShizukuBridge.isAuthorized()) readViaShizuku() ?: readViaForeground()
+        else readViaForeground()
+
+    private fun readViaForeground(): ClipData? =
+        runCatching { clipboardManager.primaryClip }.getOrNull()
+
+    private fun readViaShizuku(): ClipData? {
+        val binder = getOrCreateShizukuBinder() ?: return null
+        val variantsToTry = if (parcelVariant >= 0) intArrayOf(parcelVariant) else intArrayOf(0, 1, 2)
+        for (variant in variantsToTry) {
+            val result = transactGetPrimaryClip(binder, variant)
+            if (result.first) {
+                parcelVariant = variant
+                shizukuFailStreak = 0
+                return result.second
             }
-        }.toTypedArray()
-        val clip = runCatching { method.invoke(service, *args) as? ClipData }.getOrNull() ?: return null
-        if (clip.itemCount == 0) return null
-        return clip.getItemAt(0).text?.toString()
+        }
+        cachedBinder = null
+        shizukuFailStreak += 1
+        return null
     }
 
-    private fun resolveReadMethod(): java.lang.reflect.Method? {
-        val iface = Class.forName("android.content.IClipboard")
-        val methods: List<java.lang.reflect.Method> = try {
-            @Suppress("UNCHECKED_CAST")
-            org.lsposed.hiddenapibypass.HiddenApiBypass.getDeclaredMethods(iface) as List<java.lang.reflect.Method>
+    private fun transactGetPrimaryClip(binder: IBinder, variant: Int): Pair<Boolean, ClipData?> {
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        return try {
+            data.writeInterfaceToken(DESCRIPTOR)
+            when (variant) {
+                0 -> {
+                    // Android 16 / AOSP: (pkg, userId, deviceId)
+                    data.writeString(SHELL_PACKAGE)
+                    data.writeInt(0)
+                    data.writeInt(0)
+                }
+                1 -> {
+                    // Android 14-15: (pkg, attributionTag, userId, deviceId)
+                    data.writeString(SHELL_PACKAGE)
+                    data.writeString(null)
+                    data.writeInt(0)
+                    data.writeInt(0)
+                }
+                else -> {
+                    // Android 12-13: (pkg, userId)
+                    data.writeString(SHELL_PACKAGE)
+                    data.writeInt(0)
+                }
+            }
+            val ok = binder.transact(TX_GET_PRIMARY_CLIP, data, reply, 0)
+            if (!ok) return false to null
+            reply.readException()
+            val clip = if (reply.readInt() != 0) {
+                ClipData.CREATOR.createFromParcel(reply)
+            } else {
+                null
+            }
+            true to clip
         } catch (t: Throwable) {
-            iface.declaredMethods.toList()
+            Log.d(TAG, "Shizuku parcel variant $variant failed: ${t.message}")
+            false to null
+        } finally {
+            data.recycle()
+            reply.recycle()
         }
-        val method = methods.filter { it.name == "getPrimaryClip" }.maxByOrNull { it.parameterCount }
-        android.util.Log.i("NXLinkShizuku", "methods=" + methods.size + " getPrimaryClip=" + (method != null))
-        method?.isAccessible = true
-        readMethod = method
-        return method
     }
 
-    private fun clipboardService(): Any? = try {
-        val binder = SystemServiceHelper.getSystemService("clipboard")
-        android.util.Log.i("NXLinkShizuku", "binder=" + (binder != null))
-        if (binder == null) {
-            null
-        } else {
-            val stub = Class.forName("android.content.IClipboard\$Stub")
-            stub.getMethod("asInterface", android.os.IBinder::class.java)
-                .invoke(null, ShizukuBinderWrapper(binder))
-        }
-    } catch (t: Throwable) {
-        android.util.Log.e("NXLinkShizuku", "service failed", t)
-        null
+    private fun getOrCreateShizukuBinder(): IBinder? {
+        cachedBinder?.let { if (it.isBinderAlive) return it }
+        val raw = SystemServiceHelper.getSystemService("clipboard") ?: return null
+        val wrapped = ShizukuBinderWrapper(raw)
+        cachedBinder = wrapped
+        return wrapped
     }
 }
 
