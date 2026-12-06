@@ -52,7 +52,7 @@ class AirDropManager(
 ) {
     companion object {
         private const val TAG = "NXLinkAirDrop"
-        private const val BLE_CHUNK_BYTES = 8_192
+        private const val BLE_CHUNK_BYTES = 16_384
         private const val TCP_CHUNK_BYTES = 245_760
         private const val TCP_CONNECT_TIMEOUT_MS = 350
         private const val TCP_PROBE_TIMEOUT_MS = 250
@@ -192,11 +192,13 @@ class AirDropManager(
     private val pendingOutbound = ConcurrentHashMap<String, PendingOutbound>()
     private val inboundSessions = ConcurrentHashMap<String, InboundSession>()
     private val outboundQueue = Channel<List<Uri>>(Channel.UNLIMITED)
+    private val queuedBatches = AtomicInteger(0)
     private val inboundChunkQueue = Channel<StreamChunkSlice>(128)
 
     init {
         scope.launch {
             for (uris in outboundQueue) {
+                queuedBatches.decrementAndGet().coerceAtLeast(0)
                 runCatching { processSendUris(uris) }
                     .onFailure { Log.w(TAG, "outbound queue error: ${it.message}") }
             }
@@ -226,6 +228,19 @@ class AirDropManager(
 
     fun sendUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
+        val q = queuedBatches.incrementAndGet()
+        if (activeTransfers.get() > 0) {
+            onOutboundProgress(
+                TransferProgress(
+                    "queue_$q",
+                    "已加入发送队列（共 ${uris.size} 项）",
+                    "排队中",
+                    "等待当前任务完成",
+                    0.02f,
+                    batchLabel = "队列 +$q"
+                )
+            )
+        }
         outboundQueue.trySend(uris)
     }
 
@@ -262,7 +277,15 @@ class AirDropManager(
     }
 
     private suspend fun processSendUris(uris: List<Uri>) {
-        val client = clientProvider()
+        var client = clientProvider()
+        if (client == null || client.currentState != BleProximityClient.LinkState.ACTIVE) {
+            val waitDeadline = SystemClock.elapsedRealtime() + 6_000L
+            while (SystemClock.elapsedRealtime() < waitDeadline) {
+                delay(200L)
+                client = clientProvider()
+                if (client != null && client.currentState == BleProximityClient.LinkState.ACTIVE) break
+            }
+        }
         if (client == null || client.currentState != BleProximityClient.LinkState.ACTIVE) {
             onOutboundProgress(TransferProgress("err", "请先连接到 Mac", "正在发送", "未连接", 0f, error = "当前未连接到 Mac"))
             return
@@ -1208,5 +1231,13 @@ class AirDropManager(
         return d.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun batchTag(done: Int, total: Int): String = if (total > 1) "$done/$total" else ""
+    private fun batchTag(done: Int, total: Int): String {
+        val q = queuedBatches.get()
+        val base = if (total > 1) "$done/$total" else ""
+        return when {
+            q > 0 && base.isNotEmpty() -> "$base · 队列+$q"
+            q > 0 -> "队列+$q"
+            else -> base
+        }
+    }
 }

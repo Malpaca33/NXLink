@@ -13,8 +13,6 @@ import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.PowerManager
-import android.provider.Settings
 import android.util.LruCache
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -136,6 +134,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nxlink.app.R
 import com.nxlink.app.ble.BleProximityClient.LinkState
+import com.nxlink.app.clipboard.NXLinkAccessibilityService
 import com.nxlink.app.clipboard.ShizukuBridge
 import com.nxlink.app.protocol.CryptoEngine
 import com.nxlink.app.service.DaemonState
@@ -287,7 +286,7 @@ private fun HomeScreen(p: ApplePalette) {
     var bluetoothOn by remember { mutableStateOf(true) }
     var shizukuRunning by remember { mutableStateOf(false) }
     var shizukuAuthed by remember { mutableStateOf(false) }
-    var batteryWhitelisted by remember { mutableStateOf(true) }
+    var accessibilityEnabled by remember { mutableStateOf(false) }
     var showPairing by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var toast by remember { mutableStateOf<String?>(null) }
@@ -352,12 +351,11 @@ private fun HomeScreen(p: ApplePalette) {
     LaunchedEffect(toast) { if (toast != null) { delay(2200); toast = null } }
     LaunchedEffect(Unit) {
         val btManager = context.getSystemService(BluetoothManager::class.java)
-        val pm = context.getSystemService(PowerManager::class.java)
         while (true) {
             bluetoothOn = btManager?.adapter?.isEnabled == true
             shizukuRunning = ShizukuBridge.isRunning()
             shizukuAuthed = ShizukuBridge.isAuthorized()
-            batteryWhitelisted = pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true
+            accessibilityEnabled = NXLinkAccessibilityService.isEnabled(context)
             hasCode = CryptoEngine.isMasterKeyValid(NXLinkPrefs.masterKeyB64(context) ?: "")
             delay(1200)
         }
@@ -376,7 +374,7 @@ private fun HomeScreen(p: ApplePalette) {
         missingPermission -> "允许蓝牙与通知后即可近场直连"
         !bluetoothOn -> "打开蓝牙即可自动发现附近的 Mac"
         !hasCode -> "点右上角「配对」扫码或粘贴 Mac 配对码"
-        state == LinkState.ACTIVE -> if (bgCapable) "后台全局剪贴板与隔空投送已就绪" else "前台剪贴板与隔空投送已就绪"
+        state == LinkState.ACTIVE -> "剪贴板与隔空投送已就绪"
         else -> state.hint
     }
 
@@ -418,7 +416,7 @@ private fun HomeScreen(p: ApplePalette) {
 
             AppleCard(p, radius = 22.dp) {
                 Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    val bgReady = bgCapable || shizukuAuthed
+                    val bgReady = bgCapable || shizukuAuthed || accessibilityEnabled
                     Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         StatusPulseOrb(state, p)
                         AnimatedContent(
@@ -619,9 +617,9 @@ private fun HomeScreen(p: ApplePalette) {
     if (showSettings) {
         SettingsBottomSheet(
             p = p,
+            accessibilityEnabled = accessibilityEnabled,
             shizukuRunning = shizukuRunning,
-            shizukuAuthed = shizukuAuthed || bgCapable,
-            batteryWhitelisted = batteryWhitelisted,
+            shizukuAuthed = shizukuAuthed,
             onToast = { toast = it },
             onDismiss = { showSettings = false }
         )
@@ -988,14 +986,13 @@ private fun PairingBottomSheet(
     }
 }
 
-@SuppressLint("BatteryLife")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsBottomSheet(
     p: ApplePalette,
+    accessibilityEnabled: Boolean,
     shizukuRunning: Boolean,
     shizukuAuthed: Boolean,
-    batteryWhitelisted: Boolean,
     onToast: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1024,46 +1021,52 @@ private fun SettingsBottomSheet(
             }
             HorizontalDivider(color = p.divider)
 
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("后台权限与保活", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.inkSecondary)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("后台剪贴板与保活", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.inkSecondary)
                 ChecklistRow(
-                    Icons.Rounded.Shield,
-                    "后台全局剪贴板（Shizuku）",
-                    if (shizukuAuthed) "已授权，切到其他应用自动同步" else if (shizukuRunning) "点击授权 Shizuku，支持后台自动同步" else "未检测到 Shizuku 服务，当前仅前台可用",
-                    if (shizukuAuthed) "已开启" else "授权",
+                    Icons.Rounded.Bolt,
+                    "后台自动同步（无障碍）",
+                    if (accessibilityEnabled) "已开启，在 QQ/微信等任意应用复制自动同步" else "开启一次重启有效，免 Shizuku 自动同步手机复制内容",
+                    if (accessibilityEnabled) "已开启" else "去开启",
                     p
                 ) {
-                    if (shizukuAuthed) {
-                        onToast("后台全局剪贴板已开启")
-                    } else if (shizukuRunning) {
-                        ShizukuBridge.requestPermission()
+                    if (accessibilityEnabled) {
+                        onToast("无障碍后台同步已开启")
                     } else {
-                        onToast("请先启动 Shizuku 服务再授权")
+                        NXLinkAccessibilityService.openSettings(context)
                     }
                 }
-                HorizontalDivider(color = p.divider)
-                ChecklistRow(
-                    Icons.Rounded.BatteryChargingFull,
-                    "电池优化白名单",
-                    if (batteryWhitelisted) "已设为不受限制，锁屏保活正常" else "设为不受限制，防止锁屏断连",
-                    if (batteryWhitelisted) "已加入" else "去设置",
-                    p
-                ) {
-                    runCatching {
-                        context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                            data = Uri.fromParts("package", context.packageName, null)
-                        })
-                    }.onFailure {
-                        runCatching {
-                            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                        }.onFailure {
-                            runCatching {
-                                context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                    data = Uri.fromParts("package", context.packageName, null)
-                                })
-                            }
-                        }
+                if (shizukuRunning && !shizukuAuthed) {
+                    HorizontalDivider(color = p.divider)
+                    ChecklistRow(
+                        Icons.Rounded.Shield,
+                        "授权 Shizuku 静默同步",
+                        "检测到 Shizuku 正在运行，可直接授权免弹窗同步",
+                        "授权",
+                        p
+                    ) {
+                        ShizukuBridge.requestPermission()
                     }
+                }
+            }
+
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = p.cardSubtle.copy(alpha = 0.7f)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Rounded.Lock, null, tint = p.inkSecondary, modifier = Modifier.size(16.dp))
+                    Text(
+                        "后台保活：在系统多任务界面下拉锁定 NXLink，可防锁屏断连",
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = p.inkSecondary
+                    )
                 }
             }
             Spacer(Modifier.height(10.dp))

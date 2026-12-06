@@ -92,5 +92,18 @@
             android:name=".service.NXLinkDaemonService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+
+        <service
+            android:name=".clipboard.NXLinkAccessibilityService"
+            android:exported="false"
+            android:label="NXLink 后台剪贴板同步"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/nxlink_accessibility_config" />
+        </service>
     </application>
 </manifest>

@@ -11,6 +11,7 @@ import android.os.IBinder
 import android.util.Log
 import com.nxlink.app.ble.BleProximityClient
 import com.nxlink.app.clipboard.ClipboardProvider
+import com.nxlink.app.clipboard.NXLinkAccessibilityService
 import com.nxlink.app.clipboard.ShizukuBridge
 import com.nxlink.app.clipboard.SmartClipboardProvider
 import com.nxlink.app.protocol.*
@@ -177,6 +178,7 @@ class NXLinkDaemonService : Service() {
         override fun onLog(message: String) { Log.i(TAG, message); DaemonState.log(message) }
         override fun onClipReceived(text: String, timestampMs: Long) {
             if (timestampMs > 0L && lastLocalCopyAtMs > 0L && timestampMs + 1500L < lastLocalCopyAtMs) return
+            NXLinkAccessibilityService.noteRemoteAppliedSha(CryptoEngine.sha256Hex(text.toByteArray(Charsets.UTF_8)))
             clipboard.applyRemoteText(text)
             recordClip("Mac", text, isFile = false, thumbnailUri = null)
             notifyDaemon(DaemonState.state.value.label)
@@ -223,7 +225,11 @@ class NXLinkDaemonService : Service() {
                 notifyDaemon(DaemonState.state.value.label)
                 scope.launch { client.sendText(text) }
             },
-            onBackendChanged = { label, bg -> DaemonState.backend.value = label; DaemonState.backgroundCapable.value = bg }
+            onBackendChanged = { label, bg ->
+                val active = bg || NXLinkAccessibilityService.isEnabled(this)
+                DaemonState.backend.value = if (active) "后台自动同步" else label
+                DaemonState.backgroundCapable.value = active
+            }
         )
         client.start()
         started = true; isRunning = true
@@ -299,13 +305,17 @@ class NXLinkDaemonService : Service() {
         val body = if (lines.isEmpty()) "${if (DaemonState.backgroundCapable.value) "后台全局" else "前台模式"} · 剪贴板与隔空投送就绪"
         else lines.take(3).joinToString("\n") { "${it.preview}【${it.sourceTag}·${it.time}】" }
         val copyIntent = PendingIntent.getService(this, 1, Intent(this, NXLinkDaemonService::class.java).apply { action = ACTION_COPY_LATEST }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val pushIntent = PendingIntent.getService(this, 2, Intent(this, NXLinkDaemonService::class.java).apply { action = ACTION_SEND_CLIP }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("NXLink · $stateText")
             .setContentText(body.substringBefore("\n"))
             .setStyle(Notification.BigTextStyle().bigText(body))
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentIntent(openIntent)
-            .apply { if (lines.any { !it.isFile && !it.fullText.isNullOrEmpty() }) addAction(Notification.Action.Builder(null, "复制最新", copyIntent).build()) }
+            .apply {
+                addAction(Notification.Action.Builder(null, "推送剪贴板", pushIntent).build())
+                if (lines.any { !it.isFile && !it.fullText.isNullOrEmpty() }) addAction(Notification.Action.Builder(null, "复制最新", copyIntent).build())
+            }
             .setOngoing(true).setOnlyAlertOnce(true).build()
     }
 
