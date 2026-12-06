@@ -1,32 +1,24 @@
 # NXLink · 手机与 Mac 近场同步
 
-一句话：手机上复制，电脑上直接粘贴；电脑上复制，回手机粘贴。不经过网络，只在两台设备之间走蓝牙加密通道。
+一句话：零云端、端到端加密的 Android ↔ Mac 近场剪贴板互通与高速隔空投送。
 
-## 现在是什么状态
+## 当前状态（v2.4）
 
-- Mac 端：已经并进 **Lainux**（菜单栏那个小黄怪兽），不再单独占一个图标。
-- 手机端：`NXLinkAndroid` 已装到 NX721J，前台可用，双向文字同步已实测通过。
-- 后台同步（手机锁屏/切应用时也能同步）还没做，等 T3 接 Shizuku。
+- **兼容性**：Android 10–16（`minSdk 29`，含 HarmonyOS 2–4.2，4 架构）↔ Apple Silicon Mac（`macOS 13.0+`，M1–M6+）。
+- **Mac 端**：已完整并入 **Lainux**（`/Applications/Lainux.app`），提供毛玻璃「手机互联」面板、访达右键快速投送、ADB SmartSocket USB 高速隧道及手机同步记录直写剪贴板库。
+- **手机端**：`NXLinkAndroid` 支持 A+B 双模同步（免权限选字「发到 Mac」/ 通知栏与控制中心 1ms 透明瞬推 + Shizuku 全自动后台同步）与 USB/Wi-Fi/Tailscale/BLE 热切换多文件隔空投送。
 
-## 入口
+## 代码入口
 
-- 桌面端代码：`Lainux/src/Sources/Lainux/NXLink/`
-- 手机端代码：`（项目目录）/NXLinkAndroid/`
-- 历史版本：`legacy/NXLinkMac_已并入Lainux/`（早期独立菜单栏 App，已停用）
+- Mac 端：`/Users/mac/Projects/macOS本机工具箱/lainux/src/Sources/Lainux/NXLink/`
+  - `NXLinkBridge.swift` / `BleServer.swift` / `AirDropManager.swift` / `AdbClient.swift` / `PhoneLinkPanel.swift`
+- Android 端：`NXLinkAndroid/app/src/main/java/com/nxlink/app/`
+  - `ble/BleProximityClient.kt` / `transfer/AirDropManager.kt` / `clipboard/ClipboardProvider.kt` / `service/NXLinkDaemonService.kt` / `service/PushClipboardTileService.kt` / `ui/MainActivity.kt` / `ui/PushClipboardActivity.kt`
+- 历史归档：`legacy/NXLinkMac_已并入Lainux/`（早期独立菜单栏 App，已停用）
 
-## 文档
+## 核心文档
 
-- [产品需求](00_文档/20261205_PRD_NXLink近场同步_v1.0_Review.md)
-- [关键决策](00_文档/20261205_DISC_NXLink关键决策_v1.0_Review.md)
-- [参考项目](00_文档/20261205_RES_NXLink开源参考_v1.0_Review.md)
-- [堵点与边界](00_文档/20261205_DOC_NXLink堵点与边界_v1.0_Review.md)
-- [阶段报告](00_文档/20261205_DOC_NXLink阶段报告_v1.0_Review.md)
-- [T1 交付说明](20261205_DOC_NXLink-T1-macOS近场剪贴板交付说明_v1.0_Review.md)
-- [T2 交付说明](20261205_DOC_NXLink-T2-Android近场剪贴板交付说明_v1.0_Review.md)
-
-## 五分钟能验的事
-
-1. 手机和电脑靠近，手机打开 NXLink，点「开启同步」。
-2. 状态变成「已连上，就在旁边」。
-3. 手机复制一句话 → 电脑粘贴。
-4. 电脑复制一句话 → 手机粘贴。
+- [项目总览 README](README.md)
+- [安全模型说明](docs/SECURITY.md)
+- [产品需求 PRD v2.0](00_文档/20261206_PRD_NXLink2.0_v2.0_Review.md)
+- [核心架构与安全白皮书 v2.0](00_文档/20261206_ARCH_核心架构与安全白皮书_v2.0_Review.md)
