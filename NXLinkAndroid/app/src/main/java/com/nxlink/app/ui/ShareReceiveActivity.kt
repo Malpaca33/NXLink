@@ -79,7 +79,7 @@ class ShareReceiveActivity : ComponentActivity() {
             uris.forEachIndexed { idx, uri ->
                 val name = queryDisplayName(uri) ?: "share_${System.currentTimeMillis()}_$idx"
                 val safeName = name.replace('/', '_').replace('\\', '_')
-                val dest = File(stageDir, safeName)
+                val dest = File(stageDir, "${idx}_$safeName")
                 val ok = runCatching {
                     val stream = if (uri.scheme == "file" && uri.path != null) {
                         java.io.FileInputStream(File(uri.path!!))
@@ -88,14 +88,17 @@ class ShareReceiveActivity : ComponentActivity() {
                     }
                     stream?.use { input ->
                         BufferedOutputStream(FileOutputStream(dest), 65_536).use { out ->
-                            input.copyTo(out)
+                            input.copyTo(out, 65_536)
                         }
                         true
                     } ?: false
                 }.getOrDefault(false)
-                if (ok && dest.length() > 0) {
+                if (ok && dest.length() >= 0L) {
                     stagedUris.add(Uri.fromFile(dest))
                 }
+            }
+            if (stagedUris.isEmpty()) {
+                runCatching { stageDir.deleteRecursively() }
             }
 
             withContext(Dispatchers.Main) {
@@ -114,6 +117,9 @@ class ShareReceiveActivity : ComponentActivity() {
     }
 
     private fun queryDisplayName(uri: Uri): String? {
+        if (uri.scheme == "file" && uri.path != null) {
+            return File(uri.path!!).name.takeIf { it.isNotBlank() }
+        }
         return runCatching {
             contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                 if (c.moveToFirst()) {

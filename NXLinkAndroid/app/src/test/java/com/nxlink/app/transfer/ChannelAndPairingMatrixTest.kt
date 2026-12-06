@@ -41,8 +41,10 @@ class ChannelAndPairingMatrixTest {
         val msg = TransferUpgradeMessage(id, 45678, listOf("127.0.0.1"), ack = false)
         val parsed = TransferUpgradeMessage.parse(msg.toJsonBytes())
         assertEquals(msg, parsed)
-        val ack = TransferUpgradeMessage(id, 45678, emptyList(), ack = true)
+        val ack = TransferUpgradeMessage(id, 45678, emptyList(), ack = true, ackedOffsets = listOf(1474560L, 0L), upgradeEpoch = 2)
         assertEquals(ack, TransferUpgradeMessage.parse(ack.toJsonBytes()))
+        val downgrade = TransferUpgradeMessage(id, -1, emptyList(), ack = false, ackedOffsets = listOf(32768L))
+        assertEquals(downgrade, TransferUpgradeMessage.parse(downgrade.toJsonBytes()))
     }
 
     @Test
@@ -143,20 +145,54 @@ class ChannelAndPairingMatrixTest {
         val arrivalOrder = tcpChunks + bleChunks.reversed() + listOf(bleChunks[1])
         val tmp = java.io.File.createTempFile("nxlink_ooo_", ".bin")
         try {
-            val seen = HashSet<Long>()
+            val iv = ByteIntervalSet(payload.size.toLong())
             java.io.RandomAccessFile(tmp, "rw").use { raf ->
                 raf.setLength(payload.size.toLong())
                 for (c in arrivalOrder) {
-                    val key = (c.fileIndex.toLong() shl 32) or (c.chunkIndex.toLong() and 0xFFFFFFFFL)
-                    if (seen.add(key)) {
-                        raf.seek(c.chunkIndex.toLong() and 0xFFFFFFFFL)
+                    val off = c.chunkIndex.toLong() and 0xFFFFFFFFL
+                    val rec = iv.record(off, c.bytes.size.toLong())
+                    assertNotNull(rec)
+                    if (rec!!.addedBytes > 0L) {
+                        raf.seek(off)
                         raf.write(c.bytes)
                     }
                 }
             }
+            assertTrue(iv.isComplete)
+            assertEquals(payload.size.toLong(), iv.contiguousOffset)
             assertEquals(expectedSha, CryptoEngine.sha256Hex(tmp.readBytes()))
         } finally {
             tmp.delete()
         }
+    }
+
+    @Test
+    fun byteIntervalSetHandlesOverlapZeroByteAndLargeOffsets() {
+        val iv = ByteIntervalSet(245_760L)
+        val r1 = iv.record(0L, 32_768L)!!
+        assertEquals(32_768L, r1.addedBytes)
+        val r2 = iv.record(0L, 245_760L)!!
+        assertEquals(212_992L, r2.addedBytes)
+        assertEquals(245_760L, r2.uniqueBytes)
+        assertTrue(iv.isComplete)
+        assertNull(iv.record(240_000L, 10_000L))
+        assertNull(iv.record(-1L, 10L))
+
+        val empty = ByteIntervalSet(0L)
+        assertEquals(0L, empty.record(0L, 0L)?.uniqueBytes)
+        assertTrue(empty.isComplete)
+
+        val large = ByteIntervalSet(3_000_000_000L)
+        val bigOff = 2_500_000_000L
+        val rBig = large.record(bigOff, 245_760L)!!
+        assertEquals(245_760L, rBig.addedBytes)
+        assertEquals(0L, rBig.contiguousOffset)
+    }
+
+    @Test
+    fun sanitizeFileNameBlocksTraversal() {
+        assertEquals("secret.txt", NXLinkProtocol.sanitizeFileName("../../etc/secret.txt", 0))
+        assertEquals("file_3", NXLinkProtocol.sanitizeFileName("...", 3))
+        assertEquals("photo.jpg", NXLinkProtocol.sanitizeFileName("photo.jpg", 1))
     }
 }

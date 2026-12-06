@@ -31,6 +31,21 @@ object NXLinkProtocol {
     const val CLIP_POLL_INTERVAL_MS = 350L
     const val STREAM_CHUNK_HEADER = 24
     const val CHUNK_BODY_LIMIT = 262_144
+    const val MAX_SINGLE_FILE_BYTES = 4_294_967_295L
+    const val MAX_BLE_TOTAL_BYTES = 100L * 1024 * 1024
+
+    fun sanitizeFileName(raw: String, fallbackIndex: Int): String {
+        val last = raw.substringAfterLast('/').substringAfterLast('\\')
+        var cleaned = last
+            .replace('/', '_')
+            .replace('\\', '_')
+            .replace(':', '_')
+            .replace("\u0000", "")
+            .trim()
+        while (cleaned.startsWith('.')) cleaned = cleaned.substring(1)
+        cleaned = cleaned.replace("..", "_")
+        return cleaned.ifEmpty { "file_$fallbackIndex" }
+    }
 }
 
 enum class FrameType(val code: Byte) {
@@ -65,8 +80,8 @@ object FrameCodec {
     }
 }
 
-class FrameDecoder {
-    private var buffer = ByteArray(16 * 1024)
+class FrameDecoder(initialCapacity: Int = 300_008) {
+    private var buffer = ByteArray(initialCapacity.coerceAtLeast(16 * 1024))
     private var start = 0
     private var end = 0
     val bufferedBytes: Int get() = end - start
@@ -201,13 +216,24 @@ data class TransferDecisionMessage(val transferId: String, val accepted: Boolean
     }
 }
 
-data class TransferUpgradeMessage(val transferId: String, val tcpPort: Int, val lanIps: List<String>, val ack: Boolean) {
+data class TransferUpgradeMessage(
+    val transferId: String,
+    val tcpPort: Int,
+    val lanIps: List<String>,
+    val ack: Boolean,
+    val ackedOffsets: List<Long>? = null,
+    val upgradeEpoch: Int? = null
+) {
     fun toJsonBytes(): ByteArray = JSONObject().apply {
         put("transferId", transferId); put("tcpPort", tcpPort); put("lanIps", JSONArray(lanIps)); put("ack", ack)
+        if (ackedOffsets != null) put("ackedOffsets", JSONArray(ackedOffsets))
+        if (upgradeEpoch != null) put("upgradeEpoch", upgradeEpoch)
     }.toString().toByteArray(Charsets.UTF_8)
     companion object {
         fun parse(bytes: ByteArray): TransferUpgradeMessage = JSONObject(String(bytes, Charsets.UTF_8)).run {
-            TransferUpgradeMessage(getString("transferId"), optInt("tcpPort", 0), optJSONArray("lanIps").toStringList(), optBoolean("ack", false))
+            val offsets = optJSONArray("ackedOffsets")?.let { arr -> (0 until arr.length()).map { arr.optLong(it, 0L) } }
+            val epoch = if (has("upgradeEpoch") && !isNull("upgradeEpoch")) optInt("upgradeEpoch") else null
+            TransferUpgradeMessage(getString("transferId"), optInt("tcpPort", 0), optJSONArray("lanIps").toStringList(), optBoolean("ack", false), offsets, epoch)
         }
     }
 }

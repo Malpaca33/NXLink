@@ -19,6 +19,7 @@ import com.nxlink.app.transfer.TransferProgress
 import com.nxlink.app.ui.MainActivity
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -38,7 +39,8 @@ data class ReceivedFileEntry(
     val mimeType: String,
     val sizeBytes: Long,
     val savedUri: Uri?,
-    val time: String
+    val time: String,
+    val thumbnailUri: Uri? = null
 )
 
 object DaemonState {
@@ -56,7 +58,7 @@ object DaemonState {
     val backgroundCapable = MutableStateFlow(false)
     val outboundTransfer = MutableStateFlow<TransferProgress?>(null)
     val inboundTransfer = MutableStateFlow<TransferProgress?>(null)
-    fun log(line: String) { logs.value = (logs.value + line).takeLast(80) }
+    fun log(line: String) { logs.update { (it + line).takeLast(80) } }
 }
 
 object NXLinkPrefs {
@@ -124,6 +126,7 @@ class NXLinkDaemonService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val AIRDROP_NOTIFY_BASE = 2000
         const val ACTION_STOP = "com.nxlink.app.action.STOP"
+        const val ACTION_RELOAD_CONFIG = "com.nxlink.app.action.RELOAD_CONFIG"
         const val ACTION_SEND_CLIP = "com.nxlink.app.action.SEND_CLIP"
         const val ACTION_COPY_LATEST = "com.nxlink.app.action.COPY_LATEST"
         const val ACTION_SEND_URIS = "com.nxlink.app.action.SEND_URIS"
@@ -135,6 +138,9 @@ class NXLinkDaemonService : Service() {
 
         fun start(context: Context) { context.startForegroundService(Intent(context, NXLinkDaemonService::class.java)) }
         fun stop(context: Context) { context.stopService(Intent(context, NXLinkDaemonService::class.java)) }
+        fun reloadConfig(context: Context) {
+            context.startForegroundService(Intent(context, NXLinkDaemonService::class.java).apply { action = ACTION_RELOAD_CONFIG })
+        }
         fun sendText(context: Context, text: String) {
             context.startForegroundService(Intent(context, NXLinkDaemonService::class.java).apply { action = ACTION_SEND_CLIP; putExtra(EXTRA_CLIP_TEXT, text) })
         }
@@ -195,17 +201,16 @@ class NXLinkDaemonService : Service() {
             onInboundProgress = { p -> emitTransfer(DaemonState.inboundTransfer, p) },
             onFileReceived = { fileName, mimeType, sizeBytes, savedUri, isClipImage ->
                 val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-                DaemonState.receivedFiles.value = (listOf(ReceivedFileEntry(fileName, mimeType, sizeBytes, savedUri, time)) + DaemonState.receivedFiles.value).take(12)
-                val thumb = if (mimeType.startsWith("image/")) savedUri else null
+                val thumb = if (mimeType.startsWith("image/") || mimeType.startsWith("video/")) savedUri else null
+                DaemonState.receivedFiles.update { (listOf(ReceivedFileEntry(fileName, mimeType, sizeBytes, savedUri, time, thumb)) + it).take(30) }
                 recordClip("Mac", if (isClipImage) "图片 · $fileName" else "文件 · $fileName", isFile = true, thumbnailUri = thumb)
                 notifyDaemon(DaemonState.state.value.label)
                 notifyAirDropReceived(fileName, mimeType, savedUri, isClipImage)
             },
-            onFileSent = { title, mimeType, sizeBytes, firstUri, count ->
+            onFileSent = { fileName, mimeType, sizeBytes, openUri, thumbUri ->
                 val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-                DaemonState.sentFiles.value = (listOf(ReceivedFileEntry(title, mimeType, sizeBytes, firstUri, time)) + DaemonState.sentFiles.value).take(12)
-                val thumb = if (mimeType.startsWith("image/")) firstUri else null
-                recordClip("手机", if (count > 1) "批量隔空投送 · $title" else "隔空投送 · $title", isFile = true, thumbnailUri = thumb)
+                DaemonState.sentFiles.update { (listOf(ReceivedFileEntry(fileName, mimeType, sizeBytes, openUri, time, thumbUri)) + it).take(30) }
+                recordClip("手机", "隔空投送 · $fileName", isFile = true, thumbnailUri = thumbUri)
                 notifyDaemon(DaemonState.state.value.label)
             }
         )
@@ -250,6 +255,18 @@ class NXLinkDaemonService : Service() {
             ACTION_SEND_URIS -> {
                 val uris = intent.getParcelableArrayListExtra(EXTRA_URIS, Uri::class.java)
                 if (!uris.isNullOrEmpty() && ::airDrop.isInitialized) airDrop.sendUris(uris)
+            }
+            ACTION_RELOAD_CONFIG -> {
+                val masterKey = NXLinkPrefs.masterKeyBytes(this)
+                if (masterKey == null) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                if (started && ::client.isInitialized) client.stop()
+                client = BleProximityClient(this, masterKey, NXLinkPrefs.deviceId(this), NXLinkPrefs.deviceName(this), listener)
+                client.start()
+                started = true
+                isRunning = true
             }
             ACTION_STOP -> { stopSelf(); return START_NOT_STICKY }
         }
@@ -304,7 +321,7 @@ class NXLinkDaemonService : Service() {
     private fun recordClip(sourceTag: String, text: String, isFile: Boolean, thumbnailUri: Uri?) {
         val flat = text.replace("\r", " ").replace("\n", " ").replace(Regex("\\s+"), " ").trim()
         val entry = RecentClip(sourceTag, if (flat.length <= 36) flat else flat.take(36) + "…", if (isFile) null else text, SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date()), isFile, thumbnailUri)
-        DaemonState.recent.value = (listOf(entry) + DaemonState.recent.value).take(12)
+        DaemonState.recent.update { (listOf(entry) + it).take(30) }
         DaemonState.lastPreview.value = entry.preview
         DaemonState.lastDirection.value = sourceTag
         DaemonState.lastSync.value = entry.time

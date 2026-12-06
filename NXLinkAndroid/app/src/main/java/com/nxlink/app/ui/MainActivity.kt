@@ -6,13 +6,15 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.util.LruCache
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -52,6 +54,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -72,6 +75,8 @@ import androidx.compose.material.icons.rounded.ContentPasteGo
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Settings
@@ -103,6 +108,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -112,6 +118,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -136,8 +143,61 @@ import com.nxlink.app.service.NXLinkPrefs
 import com.nxlink.app.service.ReceivedFileEntry
 import com.nxlink.app.service.RecentClip
 import com.nxlink.app.transfer.TransferProgress
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+private object ThumbCache {
+    private val cache = LruCache<String, ImageBitmap>(48)
+    fun get(key: String): ImageBitmap? = synchronized(cache) { cache.get(key) }
+    fun put(key: String, bmp: ImageBitmap) = synchronized(cache) { cache.put(key, bmp) }
+}
+
+@Composable
+private fun rememberAsyncThumbnail(uri: Uri?, filePath: String? = null): ImageBitmap? {
+    val context = LocalContext.current
+    val appCtx = remember(context) { context.applicationContext }
+    val key = remember(uri, filePath) { uri?.toString() ?: filePath }
+    val cached = remember(key) { key?.let { ThumbCache.get(it) } }
+    val state = produceState<ImageBitmap?>(initialValue = cached, key1 = key) {
+        if (key == null) {
+            value = null
+            return@produceState
+        }
+        ThumbCache.get(key)?.let {
+            value = it
+            return@produceState
+        }
+        val decoded = withContext(Dispatchers.IO) {
+            decodeThumbnailBitmap(appCtx, uri, filePath)
+        }
+        if (decoded != null) ThumbCache.put(key, decoded)
+        value = decoded
+    }
+    return state.value
+}
+
+private fun decodeThumbnailBitmap(appCtx: Context, uri: Uri?, filePath: String?): ImageBitmap? {
+    return runCatching {
+        val src = when {
+            uri != null && uri.scheme == "file" && uri.path != null -> ImageDecoder.createSource(File(uri.path!!))
+            uri != null -> ImageDecoder.createSource(appCtx.contentResolver, uri)
+            filePath != null -> ImageDecoder.createSource(File(filePath))
+            else -> return null
+        }
+        ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+            val w = info.size.width.coerceAtLeast(1)
+            val h = info.size.height.coerceAtLeast(1)
+            val scale = maxOf(w, h).toFloat() / 96f
+            val tw = if (scale > 1f) (w / scale).toInt().coerceAtLeast(1) else w
+            val th = if (scale > 1f) (h / scale).toInt().coerceAtLeast(1) else h
+            decoder.setTargetSize(tw, th)
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        }.asImageBitmap()
+    }.getOrNull()
+}
 
 private data class ApplePalette(
     val canvas: Color,
@@ -189,8 +249,8 @@ class MainActivity : ComponentActivity() {
         val raw = intent?.dataString ?: return
         val key = CryptoEngine.extractPairingKey(raw) ?: return
         NXLinkPrefs.saveMasterKey(this, key)
-        if (NXLinkDaemonService.isRunning) NXLinkDaemonService.stop(this)
-        NXLinkDaemonService.start(this)
+        if (NXLinkDaemonService.isRunning) NXLinkDaemonService.reloadConfig(this)
+        else NXLinkDaemonService.start(this)
         android.widget.Toast.makeText(this, "扫码配对成功，正在连接 Mac", android.widget.Toast.LENGTH_SHORT).show()
     }
 }
@@ -227,6 +287,7 @@ private fun HomeScreen(p: ApplePalette) {
     var shizukuRunning by remember { mutableStateOf(false) }
     var shizukuAuthed by remember { mutableStateOf(false) }
     var batteryWhitelisted by remember { mutableStateOf(true) }
+    var showPairing by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var toast by remember { mutableStateOf<String?>(null) }
     var armedPushClip by remember { mutableStateOf(false) }
@@ -250,8 +311,8 @@ private fun HomeScreen(p: ApplePalette) {
         val key = res.data?.getStringExtra(QrScannerActivity.EXTRA_PAIRING_KEY) ?: return@rememberLauncherForActivityResult
         NXLinkPrefs.saveMasterKey(context, key)
         hasCode = true
-        if (NXLinkDaemonService.isRunning) NXLinkDaemonService.stop(context)
-        NXLinkDaemonService.start(context)
+        if (NXLinkDaemonService.isRunning) NXLinkDaemonService.reloadConfig(context)
+        else NXLinkDaemonService.start(context)
         toast = "扫码配对成功，正在连接 Mac"
     }
     val cameraPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -302,7 +363,7 @@ private fun HomeScreen(p: ApplePalette) {
     val heroSubtitle = when {
         missingPermission -> "允许蓝牙与通知后即可近场直连"
         !bluetoothOn -> "打开蓝牙即可自动发现附近的 Mac"
-        !hasCode -> "点右上角设置粘贴 Mac 配对码即可绑定"
+        !hasCode -> "点右上角「配对」扫码或粘贴 Mac 配对码"
         state == LinkState.ACTIVE -> if (bgCapable) "后台全局剪贴板与隔空投送已就绪" else "前台剪贴板与隔空投送已就绪"
         else -> state.hint
     }
@@ -314,30 +375,39 @@ private fun HomeScreen(p: ApplePalette) {
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+                .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Image(
                     painter = painterResource(R.drawable.ic_nxlink_apple),
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.size(34.dp).clip(RoundedCornerShape(8.dp))
+                    modifier = Modifier.size(32.dp).clip(RoundedCornerShape(8.dp))
                 )
                 Spacer(Modifier.width(10.dp))
-                Text("NXLink", fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.4).sp, color = p.inkPrimary)
+                Text("NXLink", fontSize = 21.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.4).sp, color = p.inkPrimary)
                 Spacer(Modifier.weight(1f))
-                Surface(onClick = { showSettings = true }, shape = CircleShape, color = p.card, border = BorderStroke(0.5.dp, p.border)) {
-                    Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Icon(Icons.Rounded.Settings, null, tint = p.inkPrimary, modifier = Modifier.size(16.dp))
-                        Text("设置", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.inkPrimary)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Surface(onClick = { showPairing = true }, shape = CircleShape, color = p.card, border = BorderStroke(0.5.dp, p.border)) {
+                        Row(modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Icon(Icons.Rounded.QrCodeScanner, null, tint = p.accent, modifier = Modifier.size(15.dp))
+                            Text("配对", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.inkPrimary)
+                        }
+                    }
+                    Surface(onClick = { showSettings = true }, shape = CircleShape, color = p.card, border = BorderStroke(0.5.dp, p.border)) {
+                        Row(modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Icon(Icons.Rounded.Settings, null, tint = p.inkPrimary, modifier = Modifier.size(15.dp))
+                            Text("设置", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.inkPrimary)
+                        }
                     }
                 }
             }
 
-            AppleCard(p, radius = 24.dp) {
-                Column(modifier = Modifier.padding(22.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            AppleCard(p, radius = 22.dp) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    val bgReady = bgCapable || shizukuAuthed
+                    Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         StatusPulseOrb(state, p)
                         AnimatedContent(
                             targetState = Triple(heroStatusLabel, heroDeviceTitle, heroSubtitle),
@@ -347,34 +417,39 @@ private fun HomeScreen(p: ApplePalette) {
                         ) { (statusLbl, devTitle, sub) ->
                             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                 if (devTitle != null) {
-                                    Text(statusLbl, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.green)
-                                    Text(devTitle, fontSize = 20.sp, fontWeight = FontWeight.Bold, lineHeight = 25.sp, color = p.inkPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(statusLbl, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.green)
+                                        Spacer(Modifier.weight(1f))
+                                        if (bgReady) {
+                                            StatusPill(Icons.Rounded.Bolt, "后台", p.green)
+                                        }
+                                        StatusPill(Icons.Rounded.Lock, "端到端加密", p.accent)
+                                    }
+                                    Text(devTitle, fontSize = 19.sp, fontWeight = FontWeight.Bold, lineHeight = 24.sp, color = p.inkPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 } else {
-                                    Text(statusLbl, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, lineHeight = 24.sp, color = p.inkPrimary, maxLines = 2)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(statusLbl, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, lineHeight = 23.sp, color = p.inkPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                        StatusPill(Icons.Rounded.Lock, "端到端加密", p.accent)
+                                    }
                                 }
-                                Text(sub, fontSize = 13.sp, color = p.inkSecondary)
+                                Text(sub, fontSize = 12.5.sp, color = p.inkSecondary)
                             }
                         }
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val bgReady = bgCapable || shizukuAuthed
-                        val modeTint = if (bgReady) p.green else p.amber
-                        StatusPill(Icons.Rounded.Bolt, if (bgReady) "后台自动同步" else "后台未授权", modeTint,
-                            onClick = if (!bgReady) {
-                                {
-                                    if (shizukuRunning) ShizukuBridge.requestPermission()
-                                    else toast = "仅前台模式：切到其他应用时需开启 Shizuku 才能自动同步剪贴板"
-                                }
-                            } else null)
-                        StatusPill(Icons.Rounded.Lock, "端到端加密", p.accent)
                     }
 
                     val primaryBtnColor by animateColorAsState(if (isRunning) p.cardSubtle else p.accent, tween(240), label = "btnBg")
                     val primaryBtnText = when {
                         missingPermission -> "允许权限"
                         !bluetoothOn -> "开启蓝牙"
-                        !hasCode -> "填写配对码"
+                        !hasCode -> "配对 Mac"
                         isRunning -> "暂停同步"
                         else -> "开启同步"
                     }
@@ -385,17 +460,17 @@ private fun HomeScreen(p: ApplePalette) {
                             when {
                                 missingPermission -> permissionLauncher.launch(permissions)
                                 !bluetoothOn -> runCatching { bluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) }
-                                !hasCode -> showSettings = true
+                                !hasCode -> showPairing = true
                                 isRunning -> { NXLinkDaemonService.stop(context); toast = "同步已暂停" }
                                 else -> { NXLinkDaemonService.start(context); toast = "正在寻找附近的 Mac" }
                             }
                         },
-                        modifier = Modifier.fillMaxWidth().height(50.dp),
+                        modifier = Modifier.fillMaxWidth().height(46.dp),
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(primaryBtnColor, if (isRunning) p.inkPrimary else Color.White),
                         elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
                     ) {
-                        Text(primaryBtnText, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        Text(primaryBtnText, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -432,35 +507,9 @@ private fun HomeScreen(p: ApplePalette) {
                 }
             }
 
-            val needShizuku = shizukuRunning && !shizukuAuthed
-            val needBattery = !batteryWhitelisted
-            if (needShizuku || needBattery) {
-                AppleCard(p) {
-                    if (needShizuku) {
-                        ChecklistRow(Icons.Rounded.Shield, "开启后台全局剪贴板", "允许 Shizuku 授权，切到其他应用也能自动同步", "授权", p) {
-                            ShizukuBridge.requestPermission()
-                        }
-                    }
-                    if (needShizuku && needBattery) HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = p.divider)
-                    if (needBattery) {
-                        ChecklistRow(Icons.Rounded.BatteryChargingFull, "加入电池白名单", "选择 NXLink 设为不受限制，防止锁屏断连", "去设置", p) {
-                            runCatching {
-                                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                            }.onFailure {
-                                runCatching {
-                                    context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                        data = Uri.fromParts("package", context.packageName, null)
-                                    })
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
             if (receivedFiles.isNotEmpty()) {
                 val shown = if (expandReceived) receivedFiles else receivedFiles.take(3)
-                SectionList("已收文件", p) {
+                SectionList("已收文件", receivedFiles.size, expandReceived, { expandReceived = !expandReceived }, p) {
                     shown.forEachIndexed { idx, file ->
                         ReceivedFileRow(file, p) {
                             val uri = file.savedUri ?: return@ReceivedFileRow
@@ -481,10 +530,14 @@ private fun HomeScreen(p: ApplePalette) {
 
             if (sentFiles.isNotEmpty()) {
                 val shown = if (expandSent) sentFiles else sentFiles.take(3)
-                SectionList("已发文件", p) {
+                SectionList("已发文件", sentFiles.size, expandSent, { expandSent = !expandSent }, p) {
                     shown.forEachIndexed { idx, file ->
                         ReceivedFileRow(file, p) {
-                            val uri = file.savedUri ?: return@ReceivedFileRow
+                            val uri = file.savedUri
+                            if (uri == null) {
+                                toast = "已发送至 Mac 下载/NXLink"
+                                return@ReceivedFileRow
+                            }
                             val i = Intent(Intent.ACTION_VIEW).apply {
                                 setDataAndType(uri, file.mimeType)
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -502,7 +555,7 @@ private fun HomeScreen(p: ApplePalette) {
 
             if (recent.isNotEmpty()) {
                 val shown = if (expandRecent) recent else recent.take(3)
-                SectionList("最近同步", p) {
+                SectionList("最近同步", recent.size, expandRecent, { expandRecent = !expandRecent }, p) {
                     shown.forEachIndexed { idx, clip ->
                         RecentClipRow(clip, p) {
                             val copyText = clip.fullText ?: return@RecentClipRow
@@ -536,14 +589,30 @@ private fun HomeScreen(p: ApplePalette) {
         }
     }
 
+    if (showPairing) {
+        PairingBottomSheet(
+            p = p,
+            onScanQr = { showPairing = false; openQrScanner() },
+            onDismiss = { showPairing = false },
+            onSavedAndReconnect = {
+                hasCode = true
+                showPairing = false
+                if (NXLinkDaemonService.isRunning) NXLinkDaemonService.reloadConfig(context)
+                else NXLinkDaemonService.start(context)
+                toast = "已保存至系统密钥库，正在重连"
+            }
+        )
+    }
+
     if (showSettings) {
-        SettingsBottomSheet(p, onScanQr = { showSettings = false; openQrScanner() }, onDismiss = { showSettings = false }) {
-            hasCode = true
-            showSettings = false
-            NXLinkDaemonService.stop(context)
-            scope.launch { delay(350); NXLinkDaemonService.start(context) }
-            toast = "已保存至系统密钥库，正在重连"
-        }
+        SettingsBottomSheet(
+            p = p,
+            shizukuRunning = shizukuRunning,
+            shizukuAuthed = shizukuAuthed || bgCapable,
+            batteryWhitelisted = batteryWhitelisted,
+            onToast = { toast = it },
+            onDismiss = { showSettings = false }
+        )
     }
 }
 
@@ -560,9 +629,49 @@ private fun FoldToggleRow(expanded: Boolean, hiddenCount: Int, p: ApplePalette, 
 }
 
 @Composable
-private fun SectionList(title: String, p: ApplePalette, content: @Composable ColumnScope.() -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.inkSecondary, modifier = Modifier.padding(start = 6.dp))
+private fun SectionList(
+    title: String,
+    totalCount: Int,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    p: ApplePalette,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.inkSecondary)
+            Spacer(Modifier.weight(1f))
+            if (totalCount > 3) {
+                Surface(
+                    onClick = onToggleExpand,
+                    shape = CircleShape,
+                    color = p.card,
+                    border = BorderStroke(0.5.dp, p.border)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            if (expanded) "收起" else "展开($totalCount)",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = p.accent
+                        )
+                        Icon(
+                            if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                            null,
+                            tint = p.accent,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+            }
+        }
         AppleCard(p, content = content)
     }
 }
@@ -633,11 +742,7 @@ private fun TransferCard(progress: TransferProgress, p: ApplePalette) {
     }
     val smoothProgress by animateFloatAsState(progress.progress.coerceIn(0f, 1f), tween(180), label = "prog")
     val meta = listOf(progress.transport, progress.batchLabel, progress.speedLabel).filter { it.isNotEmpty() }.joinToString(" · ")
-    val thumbBitmap = remember(progress.thumbnailPath) {
-        progress.thumbnailPath?.let { path ->
-            runCatching { BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = 8 })?.asImageBitmap() }.getOrNull()
-        }
-    }
+    val thumbBitmap = rememberAsyncThumbnail(uri = null, filePath = progress.thumbnailPath)
     AppleCard(p) {
         Row(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             if (thumbBitmap != null) {
@@ -680,22 +785,13 @@ private fun ChecklistRow(icon: ImageVector, title: String, subtitle: String, act
 
 @Composable
 private fun ReceivedFileRow(file: ReceivedFileEntry, p: ApplePalette, onOpen: () -> Unit) {
-    val context = LocalContext.current
     val icon = when {
         file.mimeType.startsWith("image/") -> Icons.Rounded.Image
         file.mimeType.startsWith("video/") -> Icons.Rounded.VideoFile
         else -> Icons.Rounded.Description
     }
-    val thumbBitmap = remember(file.savedUri) {
-        val uri = file.savedUri
-        if (uri != null && file.mimeType.startsWith("image/")) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.use {
-                    BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = 8 })?.asImageBitmap()
-                }
-            }.getOrNull()
-        } else null
-    }
+    val thumbSource = file.thumbnailUri ?: if (file.mimeType.startsWith("image/")) file.savedUri else null
+    val thumbBitmap = rememberAsyncThumbnail(uri = thumbSource)
     val sizeStr = when {
         file.sizeBytes >= 1024 * 1024 -> String.format("%.1f MB", file.sizeBytes / (1024.0 * 1024.0))
         file.sizeBytes >= 1024 -> String.format("%.0f KB", file.sizeBytes / 1024.0)
@@ -720,21 +816,12 @@ private fun ReceivedFileRow(file: ReceivedFileEntry, p: ApplePalette, onOpen: ()
 
 @Composable
 private fun RecentClipRow(clip: RecentClip, p: ApplePalette, onCopy: () -> Unit) {
-    val context = LocalContext.current
     val fromMac = clip.sourceTag == "Mac"
     val canCopy = !clip.isFile && !clip.fullText.isNullOrEmpty()
     var expanded by remember { mutableStateOf(false) }
     var justCopied by remember { mutableStateOf(false) }
     LaunchedEffect(justCopied) { if (justCopied) { delay(1500); justCopied = false } }
-    val thumbBitmap = remember(clip.thumbnailUri) {
-        clip.thumbnailUri?.let { uri ->
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.use {
-                    BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = 8 })?.asImageBitmap()
-                }
-            }.getOrNull()
-        }
-    }
+    val thumbBitmap = rememberAsyncThumbnail(uri = clip.thumbnailUri)
 
     Row(modifier = Modifier.fillMaxWidth().animateContentSize().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.Top) {
         Row(modifier = Modifier.weight(1f).clickable { expanded = !expanded }, verticalAlignment = Alignment.Top) {
@@ -783,71 +870,70 @@ private fun RecentClipRow(clip: RecentClip, p: ApplePalette, onCopy: () -> Unit)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SettingsBottomSheet(p: ApplePalette, onScanQr: () -> Unit, onDismiss: () -> Unit, onSavedAndReconnect: () -> Unit) {
+private fun PairingBottomSheet(
+    p: ApplePalette,
+    onScanQr: () -> Unit,
+    onDismiss: () -> Unit,
+    onSavedAndReconnect: () -> Unit
+) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var code by remember { mutableStateOf(NXLinkPrefs.masterKeyB64(context) ?: "") }
-    var pauseScreenOff by remember { mutableStateOf(NXLinkPrefs.pauseWhenScreenOff(context)) }
-    var skipSensitive by remember { mutableStateOf(NXLinkPrefs.skipSensitive(context)) }
     var feedback by remember { mutableStateOf<String?>(null) }
     var showClearConfirm by remember { mutableStateOf(false) }
     var showKeyPlain by remember { mutableStateOf(false) }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = p.card, shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)) {
-        Column(modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 22.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Text("同步与安全设置", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = p.inkPrimary)
-            SettingSwitchRow("熄屏暂停同步", "锁屏后停止轮询剪贴板，省电且防误触", pauseScreenOff, p) {
-                pauseScreenOff = it; NXLinkPrefs.setPauseWhenScreenOff(context, it)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = p.card, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 22.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text("配对 Mac", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = p.inkPrimary)
+            Button(
+                onClick = onScanQr,
+                modifier = Modifier.fillMaxWidth().height(46.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(p.accent.copy(alpha = 0.12f), p.accent),
+                elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
+            ) {
+                Icon(Icons.Rounded.QrCodeScanner, null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("扫码配对", fontWeight = FontWeight.SemiBold, maxLines = 1)
             }
-            HorizontalDivider(color = p.divider)
-            SettingSwitchRow("拦截密码管理器敏感条目", "普通密钥默认加密直传；仅拦截系统标记为敏感的密码", skipSensitive, p) {
-                skipSensitive = it; NXLinkPrefs.setSkipSensitive(context, it)
-            }
-            HorizontalDivider(color = p.divider)
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = onScanQr,
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(p.accent.copy(alpha = 0.12f), p.accent),
-                    elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
-                ) {
-                    Icon(Icons.Rounded.QrCodeScanner, null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("扫码配对 Mac（也支持系统相机直接扫）", fontWeight = FontWeight.SemiBold)
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("或手动粘贴 Mac 配对码", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.inkPrimary, modifier = Modifier.weight(1f))
+                TextButton(onClick = {
+                    val pasted = context.getSystemService(ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.trim()
+                    if (!pasted.isNullOrEmpty()) { code = CryptoEngine.extractPairingKey(pasted) ?: pasted; feedback = null }
+                }) {
+                    Icon(Icons.Rounded.ContentCopy, null, tint = p.accent, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("粘贴", fontSize = 13.sp, color = p.accent)
                 }
-                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("或手动粘贴 Mac 配对码", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.inkPrimary, modifier = Modifier.weight(1f))
-                    TextButton(onClick = {
-                        val pasted = context.getSystemService(ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.trim()
-                        if (!pasted.isNullOrEmpty()) { code = CryptoEngine.extractPairingKey(pasted) ?: pasted; feedback = null }
-                    }) {
-                        Icon(Icons.Rounded.ContentCopy, null, tint = p.accent, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("粘贴", fontSize = 13.sp, color = p.accent)
+            }
+            OutlinedTextField(
+                value = code,
+                onValueChange = { code = it; feedback = null },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                visualTransformation = if (showKeyPlain) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { showKeyPlain = !showKeyPlain }) {
+                        Icon(if (showKeyPlain) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, null, tint = p.inkSecondary)
                     }
-                }
-                OutlinedTextField(
-                    value = code,
-                    onValueChange = { code = it; feedback = null },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    visualTransformation = if (showKeyPlain) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        IconButton(onClick = { showKeyPlain = !showKeyPlain }) {
-                            Icon(if (showKeyPlain) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, null, tint = p.inkSecondary)
-                        }
-                    },
-                    shape = RoundedCornerShape(14.dp)
-                )
-                feedback?.let { Text(it, fontSize = 12.sp, color = p.amber) }
-            }
-
+                },
+                shape = RoundedCornerShape(14.dp)
+            )
+            feedback?.let { Text(it, fontSize = 12.sp, color = p.amber) }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
                     onClick = { showClearConfirm = true },
-                    modifier = Modifier.weight(1f).height(48.dp),
+                    modifier = Modifier.weight(1f).height(46.dp),
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(p.cardSubtle, p.inkPrimary),
                     elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
@@ -858,13 +944,13 @@ private fun SettingsBottomSheet(p: ApplePalette, onScanQr: () -> Unit, onDismiss
                         if (!CryptoEngine.isMasterKeyValid(trimmed)) feedback = "配对码格式不完整"
                         else { NXLinkPrefs.saveMasterKey(context, trimmed); onSavedAndReconnect() }
                     },
-                    modifier = Modifier.weight(2f).height(48.dp),
+                    modifier = Modifier.weight(2f).height(46.dp),
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(p.accent, Color.White),
                     elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
                 ) { Text("保存并重连", fontWeight = FontWeight.SemiBold) }
             }
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(10.dp))
         }
     }
 
@@ -887,6 +973,89 @@ private fun SettingsBottomSheet(p: ApplePalette, onScanQr: () -> Unit, onDismiss
             },
             dismissButton = { TextButton(onClick = { showClearConfirm = false }) { Text("取消") } }
         )
+    }
+}
+
+@SuppressLint("BatteryLife")
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SettingsBottomSheet(
+    p: ApplePalette,
+    shizukuRunning: Boolean,
+    shizukuAuthed: Boolean,
+    batteryWhitelisted: Boolean,
+    onToast: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var pauseScreenOff by remember { mutableStateOf(NXLinkPrefs.pauseWhenScreenOff(context)) }
+    var skipSensitive by remember { mutableStateOf(NXLinkPrefs.skipSensitive(context)) }
+
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = p.card, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 22.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text("同步与安全设置", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = p.inkPrimary)
+            SettingSwitchRow("熄屏暂停同步", "锁屏后停止轮询剪贴板，省电且防误触", pauseScreenOff, p) {
+                pauseScreenOff = it; NXLinkPrefs.setPauseWhenScreenOff(context, it)
+            }
+            HorizontalDivider(color = p.divider)
+            SettingSwitchRow("拦截密码管理器敏感条目", "普通密钥默认加密直传；仅拦截系统标记为敏感的密码", skipSensitive, p) {
+                skipSensitive = it; NXLinkPrefs.setSkipSensitive(context, it)
+            }
+            HorizontalDivider(color = p.divider)
+
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("后台权限与保活", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.inkSecondary)
+                ChecklistRow(
+                    Icons.Rounded.Shield,
+                    "后台全局剪贴板（Shizuku）",
+                    if (shizukuAuthed) "已授权，切到其他应用自动同步" else if (shizukuRunning) "点击授权 Shizuku，支持后台自动同步" else "未检测到 Shizuku 服务，当前仅前台可用",
+                    if (shizukuAuthed) "已开启" else "授权",
+                    p
+                ) {
+                    if (shizukuAuthed) {
+                        onToast("后台全局剪贴板已开启")
+                    } else if (shizukuRunning) {
+                        ShizukuBridge.requestPermission()
+                    } else {
+                        onToast("请先启动 Shizuku 服务再授权")
+                    }
+                }
+                HorizontalDivider(color = p.divider)
+                ChecklistRow(
+                    Icons.Rounded.BatteryChargingFull,
+                    "电池优化白名单",
+                    if (batteryWhitelisted) "已设为不受限制，锁屏保活正常" else "设为不受限制，防止锁屏断连",
+                    if (batteryWhitelisted) "已加入" else "去设置",
+                    p
+                ) {
+                    runCatching {
+                        context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                            data = Uri.fromParts("package", context.packageName, null)
+                        })
+                    }.onFailure {
+                        runCatching {
+                            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        }.onFailure {
+                            runCatching {
+                                context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                    data = Uri.fromParts("package", context.packageName, null)
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
     }
 }
 

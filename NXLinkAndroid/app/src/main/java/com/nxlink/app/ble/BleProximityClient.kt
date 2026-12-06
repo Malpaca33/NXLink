@@ -23,9 +23,10 @@ import android.os.SystemClock
 import android.util.Log
 import com.nxlink.app.protocol.*
 import kotlinx.coroutines.*
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.selects.select
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.min
@@ -73,9 +74,13 @@ class BleProximityClient(
         const val STANDBY_HOLD_MS = 15_000L
     }
 
+    enum class StreamSendResult { SENT, PURGED, CLOSED }
+
+    private data class OutboundBleFrame(val type: FrameType, val transferId: String?, val plaintext: ByteArray)
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val bluetoothManager = context.getSystemService(BluetoothManager::class.java)
-    private val writeMutex = Mutex()
+    private val purgedTransfers = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile private var state = LinkState.IDLE
     @Volatile private var socket: BluetoothSocket? = null
@@ -91,10 +96,13 @@ class BleProximityClient(
     @Volatile private var farSinceMs = 0L
     @Volatile private var nextConnectAtMs = 0L
     @Volatile private var connectAttempt = 0
+    @Volatile private var controlOutbound: Channel<OutboundBleFrame>? = null
+    @Volatile private var chunkOutbound: Channel<OutboundBleFrame>? = null
 
     private var scanner: BluetoothLeScanner? = null
     private var gattHolder: BluetoothGatt? = null
     private var sessionJob: Job? = null
+    private var writerJob: Job? = null
     private var heartbeatJob: Job? = null
     private var handshakeTimeoutJob: Job? = null
     private var scanFallbackJob: Job? = null
@@ -126,26 +134,48 @@ class BleProximityClient(
         unregisterAdapterReceiver()
         stopScanInternal()
         closeSocketQuietly()
-        listOf(heartbeatJob, handshakeTimeoutJob, sessionJob).forEach { it?.cancel() }
-        heartbeatJob = null; handshakeTimeoutJob = null; sessionJob = null
+        listOf(heartbeatJob, handshakeTimeoutJob, writerJob, sessionJob).forEach { it?.cancel() }
+        heartbeatJob = null; handshakeTimeoutJob = null; writerJob = null; sessionJob = null
+        closeOutboundChannels()
         sessionKey = null; stagedText = null
         setState(LinkState.IDLE)
     }
 
     fun sendText(text: String) {
         if (state != LinkState.ACTIVE) { stagedText = text; return }
-        scope.launch {
-            val msg = runCatching { ClipInlineMessage.create(text) }.getOrNull() ?: return@launch
-            if (!writeFrame(FrameType.CLIP_INLINE, msg.toJsonBytes())) stagedText = text
+        val msg = runCatching { ClipInlineMessage.create(text) }.getOrNull() ?: return
+        if (!enqueueControl(FrameType.CLIP_INLINE, msg.toJsonBytes())) stagedText = text
+    }
+
+    fun sendTransferOffer(offer: TransferOfferMessage) = state == LinkState.ACTIVE && enqueueControl(FrameType.TRANSFER_OFFER, offer.toJsonBytes())
+    fun sendTransferDecision(decision: TransferDecisionMessage) = state == LinkState.ACTIVE && enqueueControl(FrameType.TRANSFER_DECISION, decision.toJsonBytes())
+    fun sendTransferUpgrade(upgrade: TransferUpgradeMessage) = state == LinkState.ACTIVE && enqueueControl(FrameType.TRANSFER_UPGRADE, upgrade.toJsonBytes())
+    fun sendStreamAck(ack: StreamAckMessage) = state == LinkState.ACTIVE && enqueueControl(FrameType.STREAM_ACK, ack.toJsonBytes())
+
+    suspend fun sendStreamChunk(transferId: String, fileIndex: Int, chunkIndex: Int, bytes: ByteArray): StreamSendResult {
+        if (state != LinkState.ACTIVE) return StreamSendResult.CLOSED
+        if (purgedTransfers.remove(transferId)) return StreamSendResult.PURGED
+        val ch = chunkOutbound ?: return StreamSendResult.CLOSED
+        val payload = StreamChunkCodec.encode(transferId, fileIndex, chunkIndex, bytes)
+        return try {
+            ch.send(OutboundBleFrame(FrameType.STREAM_CHUNK, transferId, payload))
+            if (purgedTransfers.remove(transferId)) StreamSendResult.PURGED else StreamSendResult.SENT
+        } catch (_: Exception) {
+            StreamSendResult.CLOSED
         }
     }
 
-    suspend fun sendTransferOffer(offer: TransferOfferMessage) = state == LinkState.ACTIVE && writeFrame(FrameType.TRANSFER_OFFER, offer.toJsonBytes())
-    suspend fun sendTransferDecision(decision: TransferDecisionMessage) = state == LinkState.ACTIVE && writeFrame(FrameType.TRANSFER_DECISION, decision.toJsonBytes())
-    suspend fun sendTransferUpgrade(upgrade: TransferUpgradeMessage) = state == LinkState.ACTIVE && writeFrame(FrameType.TRANSFER_UPGRADE, upgrade.toJsonBytes())
-    suspend fun sendStreamAck(ack: StreamAckMessage) = state == LinkState.ACTIVE && writeFrame(FrameType.STREAM_ACK, ack.toJsonBytes())
-    suspend fun sendStreamChunk(transferId: String, fileIndex: Int, chunkIndex: Int, bytes: ByteArray) =
-        state == LinkState.ACTIVE && writeFrame(FrameType.STREAM_CHUNK, StreamChunkCodec.encode(transferId, fileIndex, chunkIndex, bytes))
+    fun purgeStreamChunks(transferId: String) {
+        purgedTransfers.add(transferId)
+        val ch = chunkOutbound ?: return
+        while (true) {
+            val next = ch.tryReceive().getOrNull() ?: break
+            if (next.transferId != transferId) {
+                ch.trySend(next)
+                break
+            }
+        }
+    }
 
     @SuppressLint("MissingPermission")
     private fun beginScan(lowPower: Boolean) {
@@ -232,6 +262,8 @@ class BleProximityClient(
             } finally {
                 handshakeTimeoutJob?.cancel(); handshakeTimeoutJob = null
                 heartbeatJob?.cancel(); heartbeatJob = null
+                writerJob?.cancel(); writerJob = null
+                closeOutboundChannels()
                 closeSocketQuietly()
                 sessionKey = null; pendingNonce = null
                 if (running && state != LinkState.IDLE) {
@@ -254,6 +286,7 @@ class BleProximityClient(
         val channel = device.createInsecureL2capChannel(psm)
         socket = channel
         withTimeout(L2CAP_TIMEOUT_MS) { channel.connect() }
+        startOutboundWriter(channel)
         setState(LinkState.HANDSHAKING)
         lastInboundAt = SystemClock.elapsedRealtime()
         handshakeTimeoutJob?.cancel()
@@ -265,7 +298,7 @@ class BleProximityClient(
         val nonce = CryptoEngine.randomBytes(NXLinkProtocol.HANDSHAKE_NONCE_BYTES)
         val eph = runCatching { CryptoEngine.generateEphemeralX25519() }.getOrNull()
         pendingNonce = nonce; pendingEph = eph
-        writeFrame(FrameType.HELLO_AUTH, HelloAuthMessage(1, "android", deviceId, deviceName, CryptoEngine.base64(nonce), null, eph?.let { CryptoEngine.base64(it.publicKeyRaw32) }).toJsonBytes())
+        enqueueControl(FrameType.HELLO_AUTH, HelloAuthMessage(1, "android", deviceId, deviceName, CryptoEngine.base64(nonce), null, eph?.let { CryptoEngine.base64(it.publicKeyRaw32) }).toJsonBytes())
         connectAttempt = 0
         startHeartbeat()
 
@@ -334,7 +367,7 @@ class BleProximityClient(
             FrameType.TRANSFER_UPGRADE -> listener.onTransferUpgrade(TransferUpgradeMessage.parse(plain))
             FrameType.STREAM_CHUNK -> listener.onStreamChunk(StreamChunkCodec.decode(plain))
             FrameType.STREAM_ACK -> listener.onStreamAck(StreamAckMessage.parse(plain))
-            FrameType.PING_PONG -> if (PingPongMessage.parse(plain).ping) writeFrame(FrameType.PING_PONG, PingPongMessage(false, System.currentTimeMillis()).toJsonBytes())
+            FrameType.PING_PONG -> if (PingPongMessage.parse(plain).ping) enqueueControl(FrameType.PING_PONG, PingPongMessage(false, System.currentTimeMillis()).toJsonBytes())
             else -> Unit
         }
     }
@@ -354,7 +387,7 @@ class BleProximityClient(
         val received = h.authHmacB64 ?: throw NXProtocolException("step2 缺少 authHmacB64")
         if (!CryptoEngine.verifyAuthHmac(CryptoEngine.authHmacBase64(key, deviceId), received)) throw NXProtocolException("配对码校验失败")
         sessionKey = key
-        writeFrame(FrameType.HELLO_AUTH, HelloAuthMessage(3, "android", deviceId, deviceName, CryptoEngine.base64(aNonce), CryptoEngine.authHmacBase64(key, h.deviceId)).toJsonBytes())
+        enqueueControl(FrameType.HELLO_AUTH, HelloAuthMessage(3, "android", deviceId, deviceName, CryptoEngine.base64(aNonce), CryptoEngine.authHmacBase64(key, h.deviceId)).toJsonBytes())
         handshakeTimeoutJob?.cancel(); handshakeTimeoutJob = null
         setState(LinkState.ACTIVE)
         listener.onPeerVerified(h.deviceName.ifEmpty { h.deviceId }, h.deviceId)
@@ -368,28 +401,62 @@ class BleProximityClient(
             while (isActive) {
                 delay(NXLinkProtocol.HEARTBEAT_INTERVAL_MS)
                 if (SystemClock.elapsedRealtime() - lastInboundAt > NXLinkProtocol.HEARTBEAT_TIMEOUT_MS) { closeSocketQuietly(); break }
-                writeFrame(FrameType.PING_PONG, PingPongMessage(true, System.currentTimeMillis()).toJsonBytes())
+                enqueueControl(FrameType.PING_PONG, PingPongMessage(true, System.currentTimeMillis()).toJsonBytes())
             }
         }
     }
 
-    private suspend fun writeFrame(type: FrameType, plaintext: ByteArray): Boolean = writeMutex.withLock {
-        val output = runCatching { socket?.outputStream }.getOrNull() ?: return@withLock false
-        val bytes = runCatching {
-            if (type.isEncrypted) CryptoEngine.sealFrame(type, plaintext, sessionKey ?: return@withLock false)
-            else FrameCodec.encode(type, plaintext)
-        }.getOrNull() ?: return@withLock false
-        try {
-            output.write(bytes); output.flush(); true
-        } catch (_: IOException) {
-            closeSocketQuietly(); false
+    private fun startOutboundWriter(channel: BluetoothSocket) {
+        closeOutboundChannels()
+        val ctrl = Channel<OutboundBleFrame>(Channel.UNLIMITED)
+        val chunks = Channel<OutboundBleFrame>(2)
+        controlOutbound = ctrl
+        chunkOutbound = chunks
+        purgedTransfers.clear()
+        writerJob?.cancel()
+        writerJob = scope.launch(Dispatchers.IO) {
+            val output = runCatching { channel.outputStream }.getOrNull() ?: return@launch
+            while (isActive) {
+                val frame = ctrl.tryReceive().getOrNull() ?: runCatching {
+                    select<OutboundBleFrame> {
+                        ctrl.onReceive { it }
+                        chunks.onReceive { it }
+                    }
+                }.getOrNull() ?: break
+                if (frame.type == FrameType.STREAM_CHUNK && frame.transferId != null && purgedTransfers.contains(frame.transferId)) {
+                    continue
+                }
+                val bytes = runCatching {
+                    if (frame.type.isEncrypted) CryptoEngine.sealFrame(frame.type, frame.plaintext, sessionKey ?: return@launch)
+                    else FrameCodec.encode(frame.type, frame.plaintext)
+                }.getOrNull() ?: continue
+                try {
+                    output.write(bytes)
+                    output.flush()
+                } catch (_: IOException) {
+                    closeSocketQuietly()
+                    break
+                }
+            }
         }
+    }
+
+    private fun enqueueControl(type: FrameType, plaintext: ByteArray): Boolean {
+        val ch = controlOutbound ?: return false
+        return ch.trySend(OutboundBleFrame(type, null, plaintext)).isSuccess
+    }
+
+    private fun closeOutboundChannels() {
+        controlOutbound?.close(); controlOutbound = null
+        chunkOutbound?.close(); chunkOutbound = null
+        purgedTransfers.clear()
     }
 
     private fun closeSession(reason: String, next: LinkState) {
         log("关闭会话：$reason")
-        listOf(handshakeTimeoutJob, heartbeatJob, sessionJob).forEach { it?.cancel() }
-        handshakeTimeoutJob = null; heartbeatJob = null; sessionJob = null
+        listOf(handshakeTimeoutJob, heartbeatJob, writerJob, sessionJob).forEach { it?.cancel() }
+        handshakeTimeoutJob = null; heartbeatJob = null; writerJob = null; sessionJob = null
+        closeOutboundChannels()
         closeSocketQuietly()
         sessionKey = null; pendingNonce = null; smoothedRssi = null; farSinceMs = 0L
         setState(next)
