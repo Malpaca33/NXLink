@@ -8,6 +8,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.os.PowerManager
@@ -107,6 +108,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
@@ -212,7 +214,8 @@ private fun HomeScreen(p: ApplePalette) {
     val recent by DaemonState.recent.collectAsState()
     val receivedFiles by DaemonState.receivedFiles.collectAsState()
     val bgCapable by DaemonState.backgroundCapable.collectAsState()
-    val transfer by DaemonState.transfer.collectAsState()
+    val outboundTransfer by DaemonState.outboundTransfer.collectAsState()
+    val inboundTransfer by DaemonState.inboundTransfer.collectAsState()
 
     var bluetoothOn by remember { mutableStateOf(true) }
     var shizukuRunning by remember { mutableStateOf(false) }
@@ -488,13 +491,20 @@ private fun HomeScreen(p: ApplePalette) {
                 }
             }
 
-            // Live AirDrop Transfer Progress (with batch count & speed)
+            // Independent Outbound & Inbound Transfer Progress Cards (full-duplex, never conflict!)
             AnimatedVisibility(
-                visible = transfer != null,
+                visible = outboundTransfer != null,
                 enter = fadeIn() + expandVertically(),
                 exit = fadeOut() + shrinkVertically()
             ) {
-                transfer?.let { TransferCard(it, p) }
+                outboundTransfer?.let { TransferCard(it, p) }
+            }
+            AnimatedVisibility(
+                visible = inboundTransfer != null,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                inboundTransfer?.let { TransferCard(it, p) }
             }
 
             // Quick Actions (Spring-press tactile tiles with crisp vector icons)
@@ -882,6 +892,14 @@ private fun TransferCard(progress: TransferProgress, p: ApplePalette) {
     val meta = listOf(progress.transport, progress.batchLabel, progress.speedLabel)
         .filter { it.isNotEmpty() }
         .joinToString(" · ")
+    val thumbBitmap = remember(progress.thumbnailPath) {
+        progress.thumbnailPath?.let { path ->
+            runCatching {
+                val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
+                BitmapFactory.decodeFile(path, opts)?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -889,42 +907,73 @@ private fun TransferCard(progress: TransferProgress, p: ApplePalette) {
         color = p.card,
         border = BorderStroke(0.5.dp, p.border)
     ) {
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = progress.error ?: progress.title,
-                    fontSize = 14.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = p.inkPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
+            if (thumbBitmap != null) {
+                Image(
+                    bitmap = thumbBitmap,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(10.dp))
                 )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = meta,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = barColor
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(barColor.copy(alpha = 0.13f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (progress.direction.contains("发")) Icons.Rounded.ArrowUpward else Icons.Rounded.FolderOpen,
+                        contentDescription = null,
+                        tint = barColor,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${progress.direction} · ${progress.error ?: progress.title}",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = p.inkPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = meta,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = barColor
+                    )
+                }
+                LinearProgressIndicator(
+                    progress = { progress.progress.coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(CircleShape),
+                    color = barColor,
+                    trackColor = p.cardSubtle
                 )
             }
-            LinearProgressIndicator(
-                progress = { progress.progress.coerceIn(0f, 1f) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(6.dp)
-                    .clip(CircleShape),
-                color = barColor,
-                trackColor = p.cardSubtle
-            )
         }
     }
 }
@@ -978,10 +1027,22 @@ private fun ChecklistRow(
 
 @Composable
 private fun ReceivedFileRow(file: ReceivedFileEntry, palette: ApplePalette, onOpen: () -> Unit) {
+    val context = LocalContext.current
     val icon = when {
         file.mimeType.startsWith("image/") -> Icons.Rounded.Image
         file.mimeType.startsWith("video/") -> Icons.Rounded.VideoFile
         else -> Icons.Rounded.Description
+    }
+    val thumbBitmap = remember(file.savedUri) {
+        val uri = file.savedUri
+        if (uri != null && file.mimeType.startsWith("image/")) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
+                    BitmapFactory.decodeStream(stream, null, opts)?.asImageBitmap()
+                }
+            }.getOrNull()
+        } else null
     }
     val sizeStr = when {
         file.sizeBytes >= 1024 * 1024 -> String.format("%.1f MB", file.sizeBytes / (1024.0 * 1024.0))
@@ -992,17 +1053,28 @@ private fun ReceivedFileRow(file: ReceivedFileEntry, palette: ApplePalette, onOp
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onOpen)
-            .padding(horizontal = 16.dp, vertical = 13.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(
-            modifier = Modifier
-                .size(34.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(palette.accent.copy(alpha = 0.12f)),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(icon, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
+        if (thumbBitmap != null) {
+            Image(
+                bitmap = thumbBitmap,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(10.dp))
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(palette.accent.copy(alpha = 0.12f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(icon, contentDescription = null, tint = palette.accent, modifier = Modifier.size(20.dp))
+            }
         }
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {

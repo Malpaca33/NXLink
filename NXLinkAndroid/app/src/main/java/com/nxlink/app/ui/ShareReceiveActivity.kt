@@ -35,14 +35,6 @@ class ShareReceiveActivity : ComponentActivity() {
                 }
                 if (stream != null) {
                     uris.add(stream)
-                } else {
-                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
-                    if (!sharedText.isNullOrEmpty()) {
-                        NXLinkDaemonService.sendText(this, sharedText)
-                        Toast.makeText(this, "已发送到 Mac 剪贴板", Toast.LENGTH_SHORT).show()
-                        finish()
-                        return
-                    }
                 }
             }
 
@@ -54,6 +46,26 @@ class ShareReceiveActivity : ComponentActivity() {
                     intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
                 }
                 if (list != null) uris.addAll(list)
+            }
+        }
+
+        // Fallback: Android 14-16 Gallery / Files apps often deliver URIs via ClipData
+        if (uris.isEmpty()) {
+            val clip = intent?.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i).uri?.let { uris.add(it) }
+                }
+            }
+        }
+
+        if (uris.isEmpty() && action == Intent.ACTION_SEND) {
+            val sharedText = intent?.getStringExtra(Intent.EXTRA_TEXT)
+            if (!sharedText.isNullOrEmpty()) {
+                NXLinkDaemonService.sendText(this, sharedText)
+                Toast.makeText(this, "已发送到 Mac 剪贴板", Toast.LENGTH_SHORT).show()
+                finish()
+                return
             }
         }
 
@@ -71,7 +83,12 @@ class ShareReceiveActivity : ComponentActivity() {
                 val safeName = name.replace('/', '_').replace('\\', '_')
                 val dest = File(stageDir, safeName)
                 val ok = runCatching {
-                    contentResolver.openInputStream(uri)?.use { input ->
+                    val stream = if (uri.scheme == "file" && uri.path != null) {
+                        java.io.FileInputStream(File(uri.path!!))
+                    } else {
+                        contentResolver.openInputStream(uri)
+                    }
+                    stream?.use { input ->
                         BufferedOutputStream(FileOutputStream(dest), 65_536).use { out ->
                             input.copyTo(out)
                         }

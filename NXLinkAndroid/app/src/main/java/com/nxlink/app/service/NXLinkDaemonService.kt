@@ -64,7 +64,8 @@ object DaemonState {
     val logs = MutableStateFlow<List<String>>(emptyList())
     val backend = MutableStateFlow("未启动")
     val backgroundCapable = MutableStateFlow(false)
-    val transfer = MutableStateFlow<TransferProgress?>(null)
+    val outboundTransfer = MutableStateFlow<TransferProgress?>(null)
+    val inboundTransfer = MutableStateFlow<TransferProgress?>(null)
 
     fun log(line: String) {
         logs.value = (logs.value + line).takeLast(80)
@@ -116,12 +117,12 @@ object NXLinkPrefs {
         val p = prefs(context)
         val existing = p.getString(KEY_DEVICE_ID, null)
         if (!existing.isNullOrBlank()) return existing
-        val generated = "nx721j-" + UUID.randomUUID().toString().take(8)
+        val generated = "android-" + UUID.randomUUID().toString().take(8)
         p.edit().putString(KEY_DEVICE_ID, generated).apply()
         return generated
     }
 
-    fun deviceName(): String = Build.MODEL?.takeIf { it.isNotBlank() } ?: "NX721J"
+    fun deviceName(): String = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"
 }
 
 class NXLinkDaemonService : Service() {
@@ -258,13 +259,24 @@ class NXLinkDaemonService : Service() {
         airDrop = AirDropManager(
             context = this,
             clientProvider = { if (::client.isInitialized) client else null },
-            onProgress = { progress ->
-                DaemonState.transfer.value = progress
+            onOutboundProgress = { progress ->
+                DaemonState.outboundTransfer.value = progress
                 if (progress?.completed == true || progress?.error != null) {
                     scope.launch {
                         delay(3500)
-                        if (DaemonState.transfer.value?.transferId == progress.transferId) {
-                            DaemonState.transfer.value = null
+                        if (DaemonState.outboundTransfer.value?.transferId == progress.transferId) {
+                            DaemonState.outboundTransfer.value = null
+                        }
+                    }
+                }
+            },
+            onInboundProgress = { progress ->
+                DaemonState.inboundTransfer.value = progress
+                if (progress?.completed == true || progress?.error != null) {
+                    scope.launch {
+                        delay(3500)
+                        if (DaemonState.inboundTransfer.value?.transferId == progress.transferId) {
+                            DaemonState.inboundTransfer.value = null
                         }
                     }
                 }
@@ -358,7 +370,8 @@ class NXLinkDaemonService : Service() {
         DaemonState.backend.value = "未启动"
         DaemonState.backgroundCapable.value = false
         DaemonState.peerName.value = null
-        DaemonState.transfer.value = null
+        DaemonState.outboundTransfer.value = null
+        DaemonState.inboundTransfer.value = null
         notificationManager.cancel(NOTIFICATION_ID)
         super.onDestroy()
     }
