@@ -252,6 +252,8 @@ class NXLinkDaemonService : Service() {
                     recordClip("手机", text, isFile = false, thumbnailUri = null)
                     scope.launch { client.sendText(text) }
                     notifyDaemon(DaemonState.state.value.label)
+                } else if (direct.isNullOrEmpty()) {
+                    NXLinkAccessibilityService.requestProbe(force = true)
                 }
             }
             ACTION_COPY_LATEST -> {

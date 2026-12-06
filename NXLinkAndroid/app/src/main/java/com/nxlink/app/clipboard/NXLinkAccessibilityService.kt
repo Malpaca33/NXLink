@@ -24,10 +24,17 @@ class NXLinkAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
-        private const val MIN_PROBE_INTERVAL_MS = 700L
+        private const val MIN_PROBE_INTERVAL_MS = 650L
         @Volatile var isServiceConnected = false
             private set
+        @Volatile private var instance: NXLinkAccessibilityService? = null
         @Volatile private var lastBroadcastSha: String? = null
+
+        fun requestProbe(force: Boolean = false): Boolean {
+            val svc = instance ?: return false
+            svc.handler.post { svc.probeClipboardViaOverlay(force) }
+            return true
+        }
 
         fun isEnabled(context: Context): Boolean {
             if (isServiceConnected) return true
@@ -59,10 +66,12 @@ class NXLinkAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        instance = this
         isServiceConnected = true
     }
 
     override fun onDestroy() {
+        if (instance === this) instance = null
         isServiceConnected = false
         removeOverlay()
         handler.removeCallbacksAndMessages(null)
@@ -73,24 +82,17 @@ class NXLinkAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null || !NXLinkDaemonService.isRunning) return
-        if (event.packageName?.toString() == packageName) return
+        val pkg = event.packageName?.toString() ?: ""
+        if (pkg == packageName) return
+        val pkgLower = pkg.lowercase()
+        if (pkgLower.contains("inputmethod") || pkgLower.endsWith("ime") || pkgLower.contains("keyboard")) return
+        val cls = event.className?.toString() ?: ""
+        if (cls.contains("EditText", ignoreCase = true) || cls.contains("InputMethod", ignoreCase = true)) return
         val shouldProbe = when (event.eventType) {
-            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
-                val label = (event.text?.joinToString(" ") ?: "") + " " + (event.contentDescription ?: "")
-                label.contains("复制", ignoreCase = true) ||
-                    label.contains("拷贝", ignoreCase = true) ||
-                    label.contains("copy", ignoreCase = true) ||
-                    label.contains("剪切", ignoreCase = true) ||
-                    label.contains("cut", ignoreCase = true)
-            }
-            AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> {
-                val label = event.text?.joinToString(" ") ?: ""
-                label.contains("复制", ignoreCase = true) ||
-                    label.contains("剪贴板", ignoreCase = true) ||
-                    label.contains("copied", ignoreCase = true)
-            }
-            AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_CLICKED,
             AccessibilityEvent.TYPE_VIEW_LONG_CLICKED,
+            AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED,
+            AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED,
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> true
             else -> false
         }
@@ -101,11 +103,11 @@ class NXLinkAccessibilityService : AccessibilityService() {
         handler.postDelayed({
             probePending = false
             lastProbeMs = SystemClock.elapsedRealtime()
-            probeClipboardViaOverlay()
-        }, 180L)
+            probeClipboardViaOverlay(force = false)
+        }, 160L)
     }
 
-    private fun probeClipboardViaOverlay() {
+    private fun probeClipboardViaOverlay(force: Boolean = false) {
         if (overlayView != null) return
         val wm = getSystemService(WindowManager::class.java) ?: return
         val cm = getSystemService(ClipboardManager::class.java) ?: return
@@ -114,7 +116,7 @@ class NXLinkAccessibilityService : AccessibilityService() {
             override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
                 super.onWindowFocusChanged(hasWindowFocus)
                 if (hasWindowFocus) {
-                    readAndDispatchClip(cm)
+                    readAndDispatchClip(cm, force)
                     handler.post { removeOverlay() }
                 }
             }
@@ -132,7 +134,7 @@ class NXLinkAccessibilityService : AccessibilityService() {
         runCatching {
             wm.addView(view, params)
             overlayView = view
-            handler.postDelayed({ removeOverlay() }, 180L)
+            handler.postDelayed({ removeOverlay() }, 350L)
         }
     }
 
@@ -142,7 +144,7 @@ class NXLinkAccessibilityService : AccessibilityService() {
         runCatching { getSystemService(WindowManager::class.java)?.removeViewImmediate(v) }
     }
 
-    private fun readAndDispatchClip(cm: ClipboardManager) {
+    private fun readAndDispatchClip(cm: ClipboardManager, force: Boolean = false) {
         val clip: ClipData = runCatching { cm.primaryClip }.getOrNull() ?: return
         if (NXLinkPrefs.skipSensitive(this)) {
             val extras = clip.description?.extras
@@ -155,7 +157,7 @@ class NXLinkAccessibilityService : AccessibilityService() {
         val raw = text.toByteArray(Charsets.UTF_8)
         if (raw.isEmpty() || raw.size > NXLinkProtocol.INLINE_TEXT_LIMIT) return
         val sha = CryptoEngine.sha256Hex(raw)
-        if (sha == lastBroadcastSha) return
+        if (!force && sha == lastBroadcastSha) return
         lastBroadcastSha = sha
         NXLinkDaemonService.sendText(this, text)
     }
