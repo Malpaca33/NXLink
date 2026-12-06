@@ -19,6 +19,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
@@ -71,12 +72,15 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VideoFile
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -110,6 +114,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -1027,6 +1033,7 @@ private fun ReceivedFileRow(file: ReceivedFileEntry, palette: ApplePalette, onOp
 private fun RecentClipRow(clip: RecentClip, palette: ApplePalette, onTap: () -> Unit) {
     val fromMac = clip.sourceTag == "Mac"
     val canCopy = !clip.isFile && !clip.fullText.isNullOrEmpty()
+    var expanded by remember { mutableStateOf(false) }
     var justCopied by remember { mutableStateOf(false) }
 
     LaunchedEffect(justCopied) {
@@ -1046,50 +1053,56 @@ private fun RecentClipRow(clip: RecentClip, palette: ApplePalette, onTap: () -> 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = canCopy, onClick = doCopy)
+            .animateContentSize()
             .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically
+        verticalAlignment = Alignment.Top
     ) {
-        // Left: 色块（Mac / 手机）
-        Surface(
-            shape = RoundedCornerShape(7.dp),
-            color = if (fromMac) palette.accent.copy(alpha = 0.14f) else palette.green.copy(alpha = 0.14f)
+        // Left + Center: 单击展开/收起全文（不触发复制）
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .clickable { expanded = !expanded },
+            verticalAlignment = Alignment.Top
         ) {
+            Surface(
+                shape = RoundedCornerShape(7.dp),
+                color = if (fromMac) palette.accent.copy(alpha = 0.14f) else palette.green.copy(alpha = 0.14f),
+                modifier = Modifier.padding(top = 1.dp)
+            ) {
+                Text(
+                    text = clip.sourceTag,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (fromMac) palette.accent else palette.green,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+            Spacer(Modifier.width(10.dp))
             Text(
-                text = clip.sourceTag,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = if (fromMac) palette.accent else palette.green,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                text = if (expanded && !clip.fullText.isNullOrEmpty()) clip.fullText else clip.preview,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                color = palette.inkPrimary,
+                maxLines = if (expanded) Int.MAX_VALUE else 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
         }
         Spacer(Modifier.width(10.dp))
 
-        // Center: 剪贴板文本（最多 2 行自然阅读）
-        Text(
-            text = clip.preview,
-            fontSize = 14.sp,
-            lineHeight = 19.sp,
-            color = palette.inkPrimary,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
-        Spacer(Modifier.width(10.dp))
-
-        // Right: 上方复制图标 + 下方小字时间
+        // Right: 大号独立复制图标按钮 + 下方小字时间（仅点此处触发复制）
         Column(
             horizontalAlignment = Alignment.End,
-            verticalArrangement = Arrangement.spacedBy(3.dp)
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             if (canCopy) {
                 Box(
                     modifier = Modifier
-                        .size(28.dp)
-                        .clip(RoundedCornerShape(8.dp))
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(10.dp))
                         .background(
-                            if (justCopied) palette.green.copy(alpha = 0.15f)
-                            else palette.cardSubtle.copy(alpha = 0.7f)
+                            if (justCopied) palette.green.copy(alpha = 0.16f)
+                            else palette.cardSubtle.copy(alpha = 0.85f)
                         )
                         .clickable(onClick = doCopy),
                     contentAlignment = Alignment.Center
@@ -1097,8 +1110,8 @@ private fun RecentClipRow(clip: RecentClip, palette: ApplePalette, onTap: () -> 
                     Icon(
                         imageVector = if (justCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                         contentDescription = "复制",
-                        tint = if (justCopied) palette.green else palette.inkSecondary,
-                        modifier = Modifier.size(15.dp)
+                        tint = if (justCopied) palette.green else palette.inkPrimary,
+                        modifier = Modifier.size(19.dp)
                     )
                 }
             }
@@ -1125,6 +1138,7 @@ private fun SettingsBottomSheet(
     var skipSensitive by remember { mutableStateOf(NXLinkPrefs.skipSensitive(context)) }
     var feedback by remember { mutableStateOf<String?>(null) }
     var showClearConfirm by remember { mutableStateOf(false) }
+    var showKeyPlain by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1207,7 +1221,17 @@ private fun SettingsBottomSheet(
                         feedback = null
                     },
                     modifier = Modifier.fillMaxWidth(),
-                    maxLines = 2,
+                    singleLine = true,
+                    visualTransformation = if (showKeyPlain) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showKeyPlain = !showKeyPlain }) {
+                            Icon(
+                                imageVector = if (showKeyPlain) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = if (showKeyPlain) "隐藏配对码" else "显示配对码",
+                                tint = palette.inkSecondary
+                            )
+                        }
+                    },
                     shape = RoundedCornerShape(14.dp)
                 )
                 feedback?.let {
