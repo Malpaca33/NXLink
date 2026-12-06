@@ -151,7 +151,12 @@ class AirDropManager(
                     val dest = File(stagingDir, "${idx}_$name")
                     val digest = MessageDigest.getInstance("SHA-256")
                     var size = 0L
-                    context.contentResolver.openInputStream(uri)?.use { input ->
+                    val inputStream = if (uri.scheme == "file" && uri.path != null) {
+                        FileInputStream(File(uri.path!!))
+                    } else {
+                        context.contentResolver.openInputStream(uri)
+                    }
+                    inputStream?.use { input ->
                         BufferedOutputStream(FileOutputStream(dest), 65_536).use { out ->
                             val buf = ByteArray(65_536)
                             while (true) {
@@ -163,6 +168,9 @@ class AirDropManager(
                             }
                         }
                     } ?: return@forEachIndexed
+                    if (uri.scheme == "file" && uri.path?.contains("/share_stage/") == true) {
+                        runCatching { File(uri.path!!).delete() }
+                    }
 
                     val sha = digest.digest().joinToString("") { "%02x".format(it) }
                     stagedFiles.add(
@@ -181,14 +189,12 @@ class AirDropManager(
                 val (lanIps, vpnIps) = collectLocalIps()
                 var serverSocket: ServerSocket? = null
                 var tcpPort = 0
-                if (lanIps.isNotEmpty() || vpnIps.isNotEmpty()) {
-                    runCatching {
-                        val ss = ServerSocket(0)
-                        ss.soTimeout = 5_000
-                        ss.receiveBufferSize = 512 * 1024
-                        serverSocket = ss
-                        tcpPort = ss.localPort
-                    }
+                runCatching {
+                    val ss = ServerSocket(0)
+                    ss.soTimeout = 5_000
+                    ss.receiveBufferSize = 512 * 1024
+                    serverSocket = ss
+                    tcpPort = ss.localPort
                 }
 
                 val pending = PendingOutbound(transferId, stagedFiles, serverSocket)
@@ -606,6 +612,11 @@ class AirDropManager(
     }
 
     private fun queryMeta(uri: Uri): Pair<String, String> {
+        if (uri.scheme == "file" && uri.path != null) {
+            val f = File(uri.path!!)
+            val name = f.name.ifBlank { "file_${System.currentTimeMillis()}" }
+            return name to guessMime(name)
+        }
         var name = "file_${System.currentTimeMillis()}"
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { c ->

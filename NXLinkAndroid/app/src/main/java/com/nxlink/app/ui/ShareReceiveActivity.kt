@@ -4,9 +4,18 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import com.nxlink.app.service.NXLinkDaemonService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
 
 class ShareReceiveActivity : ComponentActivity() {
 
@@ -48,11 +57,55 @@ class ShareReceiveActivity : ComponentActivity() {
             }
         }
 
-        if (uris.isNotEmpty()) {
-            NXLinkDaemonService.sendUris(this, uris)
-            val msg = if (uris.size == 1) "正在隔空投送到 Mac…" else "正在隔空投送 ${uris.size} 个项目到 Mac…"
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        if (uris.isEmpty()) {
+            finish()
+            return
         }
-        finish()
+
+        // Stage shared URIs inside this Activity while Gallery's temporary URI read grant is still alive!
+        CoroutineScope(Dispatchers.IO).launch {
+            val stageDir = File(cacheDir, "share_stage/${UUID.randomUUID()}").apply { mkdirs() }
+            val stagedUris = ArrayList<Uri>()
+            uris.forEachIndexed { idx, uri ->
+                val name = queryDisplayName(uri) ?: "share_${System.currentTimeMillis()}_$idx"
+                val safeName = name.replace('/', '_').replace('\\', '_')
+                val dest = File(stageDir, safeName)
+                val ok = runCatching {
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        BufferedOutputStream(FileOutputStream(dest), 65_536).use { out ->
+                            input.copyTo(out)
+                        }
+                        true
+                    } ?: false
+                }.getOrDefault(false)
+                if (ok && dest.length() > 0) {
+                    stagedUris.add(Uri.fromFile(dest))
+                }
+            }
+
+            withContext(Dispatchers.Main) {
+                if (stagedUris.isNotEmpty()) {
+                    NXLinkDaemonService.sendUris(this@ShareReceiveActivity, stagedUris)
+                    val openMain = Intent(this@ShareReceiveActivity, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    }
+                    startActivity(openMain)
+                } else {
+                    Toast.makeText(this@ShareReceiveActivity, "无法读取所选文件", Toast.LENGTH_SHORT).show()
+                }
+                finish()
+            }
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        return runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) c.getString(idx)?.takeIf { it.isNotBlank() } else null
+                } else null
+            }
+        }.getOrNull()
     }
 }
