@@ -122,7 +122,61 @@ object NXLinkPrefs {
         return generated
     }
 
-    fun deviceName(): String = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"
+    fun deviceName(context: Context): String {
+        val propNames = listOf(
+            "ro.product.marketname",
+            "ro.vendor.oplus.market.name",
+            "ro.vivo.market.name",
+            "ro.config.marketing_name",
+            "ro.product.odm.marketname"
+        )
+        for (prop in propNames) {
+            val v = readSystemProperty(prop)
+            if (!v.isNullOrBlank() && !v.equals(Build.MODEL, ignoreCase = true)) {
+                return formatMarketingName(v)
+            }
+        }
+        val sysName = runCatching {
+            android.provider.Settings.Global.getString(context.contentResolver, "device_name")
+        }.getOrNull()?.trim()
+        if (!sysName.isNullOrBlank() && !sysName.equals(Build.MODEL, ignoreCase = true)) {
+            return formatMarketingName(sysName)
+        }
+        val model = Build.MODEL?.trim().orEmpty()
+        KNOWN_MODELS[model.uppercase(Locale.ROOT)]?.let { return it }
+        if (model.isNotEmpty()) {
+            val brand = Build.BRAND?.trim().orEmpty()
+            return if (brand.isNotEmpty() && !model.startsWith(brand, ignoreCase = true)) {
+                "${formatMarketingName(brand)} $model"
+            } else {
+                model
+            }
+        }
+        return "Android"
+    }
+
+    private fun readSystemProperty(key: String): String? = runCatching {
+        val cls = Class.forName("android.os.SystemProperties")
+        val get = cls.getMethod("get", String::class.java, String::class.java)
+        (get.invoke(null, key, "") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+    }.getOrNull()
+
+    private fun formatMarketingName(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.startsWith("nubia ", ignoreCase = false)) {
+            return "Nubia " + trimmed.removePrefix("nubia ")
+        }
+        return trimmed
+    }
+
+    private val KNOWN_MODELS = mapOf(
+        "NX721J" to "Nubia Z60 Ultra",
+        "NX725J" to "Nubia Z60S Pro",
+        "NX733J" to "Nubia Z70 Ultra",
+        "NX729J" to "RedMagic 9 Pro",
+        "NX769J" to "RedMagic 9S Pro",
+        "NX789J" to "RedMagic 10 Pro"
+    )
 }
 
 class NXLinkDaemonService : Service() {
@@ -301,7 +355,7 @@ class NXLinkDaemonService : Service() {
             context = this,
             masterKey = masterKey,
             deviceId = NXLinkPrefs.deviceId(this),
-            deviceName = NXLinkPrefs.deviceName(),
+            deviceName = NXLinkPrefs.deviceName(this),
             listener = listener
         )
 

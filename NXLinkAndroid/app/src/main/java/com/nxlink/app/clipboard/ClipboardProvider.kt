@@ -216,20 +216,17 @@ class SmartClipboardProvider(
             data.writeInterfaceToken(DESCRIPTOR)
             when (variant) {
                 0 -> {
-                    // Android 16 / AOSP: (pkg, userId, deviceId)
                     data.writeString(SHELL_PACKAGE)
                     data.writeInt(0)
                     data.writeInt(0)
                 }
                 1 -> {
-                    // Android 14-15: (pkg, attributionTag, userId, deviceId)
                     data.writeString(SHELL_PACKAGE)
                     data.writeString(null)
                     data.writeInt(0)
                     data.writeInt(0)
                 }
                 else -> {
-                    // Android 12-13: (pkg, userId)
                     data.writeString(SHELL_PACKAGE)
                     data.writeInt(0)
                 }

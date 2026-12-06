@@ -49,7 +49,6 @@ class ShareReceiveActivity : ComponentActivity() {
             }
         }
 
-        // Fallback: Android 14-16 Gallery / Files apps often deliver URIs via ClipData
         if (uris.isEmpty()) {
             val clip = intent?.clipData
             if (clip != null) {
@@ -74,7 +73,6 @@ class ShareReceiveActivity : ComponentActivity() {
             return
         }
 
-        // Stage shared URIs inside this Activity while Gallery's temporary URI read grant is still alive!
         CoroutineScope(Dispatchers.IO).launch {
             val stageDir = File(cacheDir, "share_stage/${UUID.randomUUID()}").apply { mkdirs() }
             val stagedUris = ArrayList<Uri>()

@@ -18,6 +18,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
@@ -34,6 +35,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -44,6 +46,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -119,6 +122,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nxlink.app.R
@@ -148,33 +152,16 @@ private data class ApplePalette(
 )
 
 private val LightPalette = ApplePalette(
-    canvas = Color(0xFFF2F2F7),
-    card = Color(0xFFFFFFFF),
-    cardSubtle = Color(0xFFE9E9EE),
-    border = Color(0x12000000),
-    inkPrimary = Color(0xFF1C1C1E),
-    inkSecondary = Color(0xFF6E6E73),
-    accent = Color(0xFF007AFF),
-    green = Color(0xFF34C759),
-    amber = Color(0xFFFF9500),
-    divider = Color(0x14000000)
+    Color(0xFFF2F2F7), Color.White, Color(0xFFE9E9EE), Color(0x12000000),
+    Color(0xFF1C1C1E), Color(0xFF6E6E73), Color(0xFF007AFF), Color(0xFF34C759), Color(0xFFFF9500), Color(0x14000000)
 )
 
 private val DarkPalette = ApplePalette(
-    canvas = Color(0xFF000000),
-    card = Color(0xFF1C1C1E),
-    cardSubtle = Color(0xFF2C2C2E),
-    border = Color(0x1AFFFFFF),
-    inkPrimary = Color(0xFFF2F2F7),
-    inkSecondary = Color(0xFF98989D),
-    accent = Color(0xFF0A84FF),
-    green = Color(0xFF30D158),
-    amber = Color(0xFFFF9F0A),
-    divider = Color(0x1FFFFFFF)
+    Color.Black, Color(0xFF1C1C1E), Color(0xFF2C2C2E), Color(0x1AFFFFFF),
+    Color(0xFFF2F2F7), Color(0xFF98989D), Color(0xFF0A84FF), Color(0xFF30D158), Color(0xFFFF9F0A), Color(0x1FFFFFFF)
 )
 
 class MainActivity : ComponentActivity() {
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -182,23 +169,24 @@ class MainActivity : ComponentActivity() {
             val dark = isSystemInDarkTheme()
             val palette = if (dark) DarkPalette else LightPalette
             MaterialTheme(
-                colorScheme = if (dark) {
-                    darkColorScheme(
-                        primary = palette.accent,
-                        background = palette.canvas,
-                        surface = palette.card
-                    )
-                } else {
-                    lightColorScheme(
-                        primary = palette.accent,
-                        background = palette.canvas,
-                        surface = palette.card
-                    )
-                }
+                colorScheme = if (dark) darkColorScheme(primary = palette.accent, background = palette.canvas, surface = palette.card)
+                else lightColorScheme(primary = palette.accent, background = palette.canvas, surface = palette.card)
             ) {
                 HomeScreen(palette)
             }
         }
+    }
+}
+
+@Composable
+private fun AppleCard(p: ApplePalette, radius: Dp = 20.dp, content: @Composable ColumnScope.() -> Unit) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(radius),
+        color = p.card,
+        border = BorderStroke(0.5.dp, p.border)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth(), content = content)
     }
 }
 
@@ -225,47 +213,30 @@ private fun HomeScreen(p: ApplePalette) {
     var toast by remember { mutableStateOf<String?>(null) }
     var armedPushClip by remember { mutableStateOf(false) }
 
-    LaunchedEffect(armedPushClip) {
-        if (armedPushClip) {
-            delay(3000)
-            armedPushClip = false
-        }
-    }
-
     val permissions = remember {
-        arrayOf(
-            Manifest.permission.BLUETOOTH_SCAN,
-            Manifest.permission.BLUETOOTH_CONNECT,
-            Manifest.permission.POST_NOTIFICATIONS
-        )
+        arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.POST_NOTIFICATIONS)
     }
-
-    val permissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { }
-    val bluetoothLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { }
-    val filePickerLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris ->
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
+    val bluetoothLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { }
+    val filePickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
             NXLinkDaemonService.sendUris(context, uris)
             toast = if (uris.size == 1) "正在隔空投送到 Mac" else "正在批量投送 ${uris.size} 项到 Mac"
         }
     }
 
-    val missingPermission = permissions.any {
-        context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
-    }
-    var hasCode by remember {
-        mutableStateOf(CryptoEngine.isMasterKeyValid(NXLinkPrefs.masterKeyB64(context) ?: ""))
-    }
+    val missingPermission = permissions.any { context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+    var hasCode by remember { mutableStateOf(CryptoEngine.isMasterKeyValid(NXLinkPrefs.masterKeyB64(context) ?: "")) }
 
     LaunchedEffect(Unit) {
-        if (missingPermission) permissionLauncher.launch(permissions)
+        if (missingPermission) {
+            permissionLauncher.launch(permissions)
+        } else if (hasCode && !NXLinkDaemonService.isRunning) {
+            NXLinkDaemonService.start(context)
+        }
     }
-
+    LaunchedEffect(armedPushClip) { if (armedPushClip) { delay(3000); armedPushClip = false } }
+    LaunchedEffect(toast) { if (toast != null) { delay(2200); toast = null } }
     LaunchedEffect(Unit) {
         val btManager = context.getSystemService(BluetoothManager::class.java)
         val pm = context.getSystemService(PowerManager::class.java)
@@ -276,13 +247,6 @@ private fun HomeScreen(p: ApplePalette) {
             batteryWhitelisted = pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true
             hasCode = CryptoEngine.isMasterKeyValid(NXLinkPrefs.masterKeyB64(context) ?: "")
             delay(1200)
-        }
-    }
-
-    LaunchedEffect(toast) {
-        if (toast != null) {
-            delay(2200)
-            toast = null
         }
     }
 
@@ -303,11 +267,7 @@ private fun HomeScreen(p: ApplePalette) {
         else -> state.hint
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(p.canvas)
-    ) {
+    Box(modifier = Modifier.fillMaxSize().background(p.canvas)) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -317,134 +277,54 @@ private fun HomeScreen(p: ApplePalette) {
                 .padding(horizontal = 20.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Top Bar
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Image(
                     painter = painterResource(R.drawable.ic_nxlink_apple),
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(8.dp))
+                    modifier = Modifier.size(34.dp).clip(RoundedCornerShape(8.dp))
                 )
                 Spacer(Modifier.width(10.dp))
-                Text(
-                    text = "NXLink",
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.4).sp,
-                    color = p.inkPrimary
-                )
+                Text("NXLink", fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.4).sp, color = p.inkPrimary)
                 Spacer(Modifier.weight(1f))
-                Surface(
-                    onClick = { showSettings = true },
-                    shape = CircleShape,
-                    color = p.card,
-                    border = BorderStroke(0.5.dp, p.border)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Settings,
-                            contentDescription = null,
-                            tint = p.inkPrimary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = "设置",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = p.inkPrimary
-                        )
+                Surface(onClick = { showSettings = true }, shape = CircleShape, color = p.card, border = BorderStroke(0.5.dp, p.border)) {
+                    Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Icon(Icons.Rounded.Settings, null, tint = p.inkPrimary, modifier = Modifier.size(16.dp))
+                        Text("设置", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.inkPrimary)
                     }
                 }
             }
 
-            // Continuity Hero Card (Device name wraps naturally up to 2 lines — never truncated!)
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(24.dp),
-                color = p.card,
-                border = BorderStroke(0.5.dp, p.border)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(22.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        StatusPulseOrb(state = state, palette = p)
-                        Column(
+            AppleCard(p, radius = 24.dp) {
+                Column(modifier = Modifier.padding(22.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        StatusPulseOrb(state, p)
+                        AnimatedContent(
+                            targetState = Triple(heroStatusLabel, heroDeviceTitle, heroSubtitle),
+                            transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(140)) },
                             modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            if (heroDeviceTitle != null) {
-                                Text(
-                                    text = heroStatusLabel,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = p.green
-                                )
-                                Text(
-                                    text = heroDeviceTitle,
-                                    fontSize = 20.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    lineHeight = 25.sp,
-                                    color = p.inkPrimary,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            } else {
-                                Text(
-                                    text = heroStatusLabel,
-                                    fontSize = 19.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    lineHeight = 24.sp,
-                                    color = p.inkPrimary,
-                                    maxLines = 2
-                                )
+                            label = "heroState"
+                        ) { (statusLbl, devTitle, sub) ->
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                if (devTitle != null) {
+                                    Text(statusLbl, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.green)
+                                    Text(devTitle, fontSize = 20.sp, fontWeight = FontWeight.Bold, lineHeight = 25.sp, color = p.inkPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                } else {
+                                    Text(statusLbl, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, lineHeight = 24.sp, color = p.inkPrimary, maxLines = 2)
+                                }
+                                Text(sub, fontSize = 13.sp, color = p.inkSecondary)
                             }
-                            Text(
-                                text = heroSubtitle,
-                                fontSize = 13.sp,
-                                color = p.inkSecondary
-                            )
                         }
                     }
 
-                    // Mode & Security badges with crisp vector icons
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         val modeTint = if (bgCapable || shizukuAuthed) p.green else p.amber
-                        StatusPill(
-                            icon = Icons.Rounded.Bolt,
-                            text = if (bgCapable || shizukuAuthed) "后台全局同步" else "仅前台模式",
-                            tint = modeTint,
-                            onClick = if (!shizukuAuthed && shizukuRunning) {
-                                { ShizukuBridge.requestPermission() }
-                            } else null
-                        )
-                        StatusPill(
-                            icon = Icons.Rounded.Lock,
-                            text = "X25519 加密",
-                            tint = p.accent
-                        )
+                        StatusPill(Icons.Rounded.Bolt, if (bgCapable || shizukuAuthed) "后台全局同步" else "仅前台模式", modeTint,
+                            onClick = if (!shizukuAuthed && shizukuRunning) { { ShizukuBridge.requestPermission() } } else null)
+                        StatusPill(Icons.Rounded.Lock, "X25519 加密", p.accent)
                     }
 
-                    val primaryBtnColor by animateColorAsState(
-                        targetValue = if (isRunning) p.cardSubtle else p.accent,
-                        animationSpec = tween(240),
-                        label = "primaryBtnBg"
-                    )
+                    val primaryBtnColor by animateColorAsState(if (isRunning) p.cardSubtle else p.accent, tween(240), label = "btnBg")
                     val primaryBtnText = when {
                         missingPermission -> "允许权限"
                         !bluetoothOn -> "开启蓝牙"
@@ -458,225 +338,100 @@ private fun HomeScreen(p: ApplePalette) {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             when {
                                 missingPermission -> permissionLauncher.launch(permissions)
-                                !bluetoothOn -> runCatching {
-                                    bluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
-                                }
+                                !bluetoothOn -> runCatching { bluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) }
                                 !hasCode -> showSettings = true
-                                isRunning -> {
-                                    NXLinkDaemonService.stop(context)
-                                    toast = "同步已暂停"
-                                }
-                                else -> {
-                                    NXLinkDaemonService.start(context)
-                                    toast = "正在寻找附近的 Mac"
-                                }
+                                isRunning -> { NXLinkDaemonService.stop(context); toast = "同步已暂停" }
+                                else -> { NXLinkDaemonService.start(context); toast = "正在寻找附近的 Mac" }
                             }
                         },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(50.dp),
+                        modifier = Modifier.fillMaxWidth().height(50.dp),
                         shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = primaryBtnColor,
-                            contentColor = if (isRunning) p.inkPrimary else Color.White
-                        ),
+                        colors = ButtonDefaults.buttonColors(primaryBtnColor, if (isRunning) p.inkPrimary else Color.White),
                         elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
                     ) {
-                        Text(
-                            text = primaryBtnText,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        Text(primaryBtnText, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
 
-            // Independent Outbound & Inbound Transfer Progress Cards (full-duplex, never conflict!)
-            AnimatedVisibility(
-                visible = outboundTransfer != null,
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically()
-            ) {
+            AnimatedVisibility(outboundTransfer != null, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
                 outboundTransfer?.let { TransferCard(it, p) }
             }
-            AnimatedVisibility(
-                visible = inboundTransfer != null,
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically()
-            ) {
+            AnimatedVisibility(inboundTransfer != null, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
                 inboundTransfer?.let { TransferCard(it, p) }
             }
 
-            // Quick Actions (Spring-press tactile tiles with crisp vector icons)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                ActionTile(Modifier.weight(1f), Icons.Rounded.ArrowUpward, "批量隔空投送", "照片、视频与任意文件", p.accent, p, state == LinkState.ACTIVE) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    filePickerLauncher.launch(arrayOf("*/*"))
+                }
                 ActionTile(
-                    modifier = Modifier.weight(1f),
-                    icon = Icons.Rounded.ArrowUpward,
-                    title = "批量隔空投送",
-                    subtitle = "照片、视频与任意文件",
-                    accent = p.accent,
-                    palette = p,
-                    enabled = state == LinkState.ACTIVE,
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        filePickerLauncher.launch(arrayOf("*/*"))
-                    }
-                )
-                ActionTile(
-                    modifier = Modifier.weight(1f),
-                    icon = Icons.Rounded.ContentPasteGo,
-                    title = if (armedPushClip) "再点一次确认" else "推送剪贴板",
-                    subtitle = if (armedPushClip) "将立刻发到 Mac" else "双击确认防误发",
-                    accent = if (armedPushClip) p.amber else p.green,
-                    palette = p,
-                    enabled = state == LinkState.ACTIVE,
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        if (!armedPushClip) {
-                            armedPushClip = true
-                        } else {
-                            armedPushClip = false
-                            NXLinkDaemonService.sendCurrentClipboardNow(context)
-                            toast = "已推送当前剪贴板到 Mac"
-                        }
-                    }
-                )
-            }
-
-            // Actionable Setup Card (only shown when something needs 1-tap resolution)
-            val needShizukuAuth = shizukuRunning && !shizukuAuthed
-            val needBattery = !batteryWhitelisted
-            if (needShizukuAuth || needBattery) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(20.dp),
-                    color = p.card,
-                    border = BorderStroke(0.5.dp, p.border)
+                    Modifier.weight(1f),
+                    Icons.Rounded.ContentPasteGo,
+                    if (armedPushClip) "再点一次确认" else "推送剪贴板",
+                    if (armedPushClip) "将立刻发到 Mac" else "双击确认防误发",
+                    if (armedPushClip) p.amber else p.green,
+                    p,
+                    state == LinkState.ACTIVE
                 ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        if (needShizukuAuth) {
-                            ChecklistRow(
-                                icon = Icons.Rounded.Shield,
-                                title = "开启后台全局剪贴板",
-                                subtitle = "允许 Shizuku 授权，切到其他应用也能自动同步",
-                                actionLabel = "授权",
-                                palette = p,
-                                onClick = { ShizukuBridge.requestPermission() }
-                            )
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    if (!armedPushClip) {
+                        armedPushClip = true
+                    } else {
+                        armedPushClip = false
+                        NXLinkDaemonService.sendCurrentClipboardNow(context)
+                        toast = "已推送当前剪贴板到 Mac"
+                    }
+                }
+            }
+
+            val needShizuku = shizukuRunning && !shizukuAuthed
+            val needBattery = !batteryWhitelisted
+            if (needShizuku || needBattery) {
+                AppleCard(p) {
+                    if (needShizuku) {
+                        ChecklistRow(Icons.Rounded.Shield, "开启后台全局剪贴板", "允许 Shizuku 授权，切到其他应用也能自动同步", "授权", p) {
+                            ShizukuBridge.requestPermission()
                         }
-                        if (needShizukuAuth && needBattery) {
-                            HorizontalDivider(
-                                modifier = Modifier.padding(horizontal = 18.dp),
-                                color = p.divider
-                            )
-                        }
-                        if (needBattery) {
-                            ChecklistRow(
-                                icon = Icons.Rounded.BatteryChargingFull,
-                                title = "加入电池白名单",
-                                subtitle = "避免锁屏后系统休眠中断连接",
-                                actionLabel = "去设置",
-                                palette = p,
-                                onClick = {
-                                    @SuppressLint("BatteryLife")
-                                    val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                                        data = Uri.parse("package:${context.packageName}")
-                                    }
-                                    runCatching { context.startActivity(i) }
-                                }
-                            )
+                    }
+                    if (needShizuku && needBattery) HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = p.divider)
+                    if (needBattery) {
+                        ChecklistRow(Icons.Rounded.BatteryChargingFull, "加入电池白名单", "避免锁屏后系统休眠中断连接", "去设置", p) {
+                            @SuppressLint("BatteryLife")
+                            val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply { data = Uri.parse("package:${context.packageName}") }
+                            runCatching { context.startActivity(i) }
                         }
                     }
                 }
             }
 
-            // Received Files Card (1-tap open/preview so files are NEVER hard to find!)
             if (receivedFiles.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "已收文件",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = p.inkSecondary,
-                        modifier = Modifier.padding(start = 6.dp)
-                    )
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(20.dp),
-                        color = p.card,
-                        border = BorderStroke(0.5.dp, p.border)
-                    ) {
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            receivedFiles.take(5).forEachIndexed { idx, file ->
-                                ReceivedFileRow(
-                                    file = file,
-                                    palette = p,
-                                    onOpen = {
-                                        val uri = file.savedUri
-                                        if (uri != null) {
-                                            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                                                setDataAndType(uri, file.mimeType)
-                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                            }
-                                            runCatching { context.startActivity(viewIntent) }
-                                                .onFailure { toast = "已保存在系统相册 / 下载目录" }
-                                        }
-                                    }
-                                )
-                                if (idx < receivedFiles.take(5).lastIndex) {
-                                    HorizontalDivider(
-                                        modifier = Modifier.padding(horizontal = 18.dp),
-                                        color = p.divider
-                                    )
-                                }
+                SectionList("已收文件", p) {
+                    receivedFiles.take(5).forEachIndexed { idx, file ->
+                        ReceivedFileRow(file, p) {
+                            val uri = file.savedUri ?: return@ReceivedFileRow
+                            val i = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(uri, file.mimeType)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }
+                            runCatching { context.startActivity(i) }.onFailure { toast = "已保存在相册 / 下载目录" }
                         }
+                        if (idx < receivedFiles.take(5).lastIndex) HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = p.divider)
                     }
                 }
             }
 
-            // Recent Synced History
             if (recent.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "最近同步",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = p.inkSecondary,
-                        modifier = Modifier.padding(start = 6.dp)
-                    )
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(20.dp),
-                        color = p.card,
-                        border = BorderStroke(0.5.dp, p.border)
-                    ) {
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            recent.take(6).forEachIndexed { idx, clip ->
-                                RecentClipRow(
-                                    clip = clip,
-                                    palette = p,
-                                    onTap = {
-                                        val copyText = clip.fullText
-                                        if (!copyText.isNullOrEmpty()) {
-                                            val cm = context.getSystemService(ClipboardManager::class.java)
-                                            cm?.setPrimaryClip(ClipData.newPlainText("NXLink", copyText))
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            toast = "已复制到剪贴板"
-                                        }
-                                    }
-                                )
-                                if (idx < recent.take(6).lastIndex) {
-                                    HorizontalDivider(
-                                        modifier = Modifier.padding(horizontal = 18.dp),
-                                        color = p.divider
-                                    )
-                                }
-                            }
+                SectionList("最近同步", p) {
+                    recent.take(6).forEachIndexed { idx, clip ->
+                        RecentClipRow(clip, p) {
+                            val copyText = clip.fullText ?: return@RecentClipRow
+                            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("NXLink", copyText))
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            toast = "已复制到剪贴板"
                         }
+                        if (idx < recent.take(6).lastIndex) HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = p.divider)
                     }
                 }
             }
@@ -684,200 +439,91 @@ private fun HomeScreen(p: ApplePalette) {
             Spacer(Modifier.height(16.dp))
         }
 
-        // Floating Apple Pill Toast
         AnimatedVisibility(
             visible = toast != null,
             enter = fadeIn() + expandVertically(),
             exit = fadeOut() + shrinkVertically(),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(bottom = 24.dp)
+            modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 24.dp)
         ) {
             toast?.let { msg ->
-                Surface(
-                    shape = CircleShape,
-                    color = p.inkPrimary,
-                    shadowElevation = 6.dp
-                ) {
-                    Text(
-                        text = msg,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = p.card,
-                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
-                    )
+                Surface(shape = CircleShape, color = p.inkPrimary, shadowElevation = 6.dp) {
+                    Text(msg, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.card, modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp))
                 }
             }
         }
     }
 
     if (showSettings) {
-        SettingsBottomSheet(
-            palette = p,
-            onDismiss = { showSettings = false },
-            onSavedAndReconnect = {
-                showSettings = false
-                NXLinkDaemonService.stop(context)
-                scope.launch {
-                    delay(350)
-                    NXLinkDaemonService.start(context)
-                }
-                toast = "已保存至系统密钥库，正在重连"
-            }
-        )
+        SettingsBottomSheet(p, onDismiss = { showSettings = false }) {
+            showSettings = false
+            NXLinkDaemonService.stop(context)
+            scope.launch { delay(350); NXLinkDaemonService.start(context) }
+            toast = "已保存至系统密钥库，正在重连"
+        }
     }
 }
 
 @Composable
-private fun StatusPulseOrb(state: LinkState, palette: ApplePalette) {
-    val activeColor = when (state) {
-        LinkState.ACTIVE -> palette.green
-        LinkState.SCANNING, LinkState.CONNECTING, LinkState.HANDSHAKING -> palette.accent
-        LinkState.ERROR -> palette.amber
-        else -> palette.inkSecondary.copy(alpha = 0.45f)
+private fun SectionList(title: String, p: ApplePalette, content: @Composable ColumnScope.() -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.inkSecondary, modifier = Modifier.padding(start = 6.dp))
+        AppleCard(p, content = content)
     }
-    val pulsing = state == LinkState.SCANNING || state == LinkState.CONNECTING || state == LinkState.HANDSHAKING || state == LinkState.ACTIVE
+}
+
+@Composable
+private fun StatusPulseOrb(state: LinkState, p: ApplePalette) {
+    val activeColor = when (state) {
+        LinkState.ACTIVE -> p.green
+        LinkState.SCANNING, LinkState.CONNECTING, LinkState.HANDSHAKING -> p.accent
+        LinkState.ERROR -> p.amber
+        else -> p.inkSecondary.copy(alpha = 0.45f)
+    }
+    val pulsing = state != LinkState.IDLE && state != LinkState.ERROR && state != LinkState.STANDBY
     val infinite = rememberInfiniteTransition(label = "orb")
     val pulseScale by infinite.animateFloat(
-        initialValue = 1.0f,
-        targetValue = if (state == LinkState.ACTIVE) 1.32f else 1.55f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(if (state == LinkState.ACTIVE) 2200 else 1300, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "scale"
+        1f, if (state == LinkState.ACTIVE) 1.32f else 1.55f,
+        infiniteRepeatable(tween(if (state == LinkState.ACTIVE) 2200 else 1300, easing = FastOutSlowInEasing), RepeatMode.Restart), label = "s"
     )
     val pulseAlpha by infinite.animateFloat(
-        initialValue = 0.36f,
-        targetValue = 0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(if (state == LinkState.ACTIVE) 2200 else 1300, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "alpha"
+        0.36f, 0f,
+        infiniteRepeatable(tween(if (state == LinkState.ACTIVE) 2200 else 1300, easing = FastOutSlowInEasing), RepeatMode.Restart), label = "a"
     )
-
-    Box(
-        modifier = Modifier.size(46.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        if (pulsing) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .scale(pulseScale)
-                    .clip(CircleShape)
-                    .background(activeColor.copy(alpha = pulseAlpha))
-            )
-        }
+    Box(modifier = Modifier.size(46.dp), contentAlignment = Alignment.Center) {
+        if (pulsing) Box(Modifier.size(34.dp).scale(pulseScale).clip(CircleShape).background(activeColor.copy(alpha = pulseAlpha)))
         Box(
-            modifier = Modifier
-                .size(34.dp)
-                .clip(CircleShape)
-                .background(
-                    Brush.linearGradient(
-                        listOf(activeColor.copy(alpha = 0.22f), activeColor.copy(alpha = 0.10f))
-                    )
-                ),
+            Modifier.size(34.dp).clip(CircleShape).background(Brush.linearGradient(listOf(activeColor.copy(0.22f), activeColor.copy(0.10f)))),
             contentAlignment = Alignment.Center
         ) {
-            Box(
-                modifier = Modifier
-                    .size(12.dp)
-                    .clip(CircleShape)
-                    .background(activeColor)
-            )
+            Box(Modifier.size(12.dp).clip(CircleShape).background(activeColor))
         }
     }
 }
 
 @Composable
-private fun StatusPill(
-    icon: ImageVector,
-    text: String,
-    tint: Color,
-    onClick: (() -> Unit)? = null
-) {
-    Surface(
-        modifier = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier,
-        shape = CircleShape,
-        color = tint.copy(alpha = 0.13f)
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Icon(imageVector = icon, contentDescription = null, tint = tint, modifier = Modifier.size(13.dp))
-            Text(text = text, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = tint)
+private fun StatusPill(icon: ImageVector, text: String, tint: Color, onClick: (() -> Unit)? = null) {
+    Surface(modifier = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier, shape = CircleShape, color = tint.copy(alpha = 0.13f)) {
+        Row(modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Icon(icon, null, tint = tint, modifier = Modifier.size(13.dp))
+            Text(text, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = tint)
         }
     }
 }
 
 @Composable
-private fun ActionTile(
-    modifier: Modifier,
-    icon: ImageVector,
-    title: String,
-    subtitle: String,
-    accent: Color,
-    palette: ApplePalette,
-    enabled: Boolean,
-    onClick: () -> Unit
-) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed && enabled) 0.96f else 1f,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "tileScale"
-    )
+private fun ActionTile(modifier: Modifier, icon: ImageVector, title: String, subtitle: String, accent: Color, p: ApplePalette, enabled: Boolean, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val pressed by src.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (pressed && enabled) 0.96f else 1f, spring(stiffness = Spring.StiffnessMediumLow), label = "tile")
     val alpha = if (enabled) 1f else 0.45f
-
-    Surface(
-        onClick = onClick,
-        enabled = enabled,
-        interactionSource = interactionSource,
-        modifier = modifier.scale(scale),
-        shape = RoundedCornerShape(20.dp),
-        color = palette.card,
-        border = BorderStroke(0.5.dp, palette.border)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(accent.copy(alpha = 0.13f * alpha)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = accent.copy(alpha = alpha),
-                    modifier = Modifier.size(19.dp)
-                )
+    Surface(onClick = onClick, enabled = enabled, interactionSource = src, modifier = modifier.scale(scale), shape = RoundedCornerShape(20.dp), color = p.card, border = BorderStroke(0.5.dp, p.border)) {
+        Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Box(Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(accent.copy(alpha = 0.13f * alpha)), contentAlignment = Alignment.Center) {
+                Icon(icon, null, tint = accent.copy(alpha = alpha), modifier = Modifier.size(19.dp))
             }
             Spacer(Modifier.height(2.dp))
-            Text(
-                text = title,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = palette.inkPrimary.copy(alpha = alpha)
-            )
-            Text(
-                text = subtitle,
-                fontSize = 12.sp,
-                color = palette.inkSecondary.copy(alpha = alpha),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = p.inkPrimary.copy(alpha = alpha))
+            Text(subtitle, fontSize = 12.sp, color = p.inkSecondary.copy(alpha = alpha), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -889,144 +535,55 @@ private fun TransferCard(progress: TransferProgress, p: ApplePalette) {
         progress.completed -> p.green
         else -> p.accent
     }
-    val meta = listOf(progress.transport, progress.batchLabel, progress.speedLabel)
-        .filter { it.isNotEmpty() }
-        .joinToString(" · ")
+    val smoothProgress by animateFloatAsState(progress.progress.coerceIn(0f, 1f), tween(180), label = "prog")
+    val meta = listOf(progress.transport, progress.batchLabel, progress.speedLabel).filter { it.isNotEmpty() }.joinToString(" · ")
     val thumbBitmap = remember(progress.thumbnailPath) {
         progress.thumbnailPath?.let { path ->
-            runCatching {
-                val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
-                BitmapFactory.decodeFile(path, opts)?.asImageBitmap()
-            }.getOrNull()
+            runCatching { BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = 8 })?.asImageBitmap() }.getOrNull()
         }
     }
-
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        color = p.card,
-        border = BorderStroke(0.5.dp, p.border)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
+    AppleCard(p) {
+        Row(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             if (thumbBitmap != null) {
-                Image(
-                    bitmap = thumbBitmap,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                )
+                Image(bitmap = thumbBitmap, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)))
             } else {
-                Box(
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(barColor.copy(alpha = 0.13f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = if (progress.direction.contains("发")) Icons.Rounded.ArrowUpward else Icons.Rounded.FolderOpen,
-                        contentDescription = null,
-                        tint = barColor,
-                        modifier = Modifier.size(20.dp)
-                    )
+                Box(Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)).background(barColor.copy(alpha = 0.13f)), contentAlignment = Alignment.Center) {
+                    Icon(if (progress.direction.contains("发")) Icons.Rounded.ArrowUpward else Icons.Rounded.FolderOpen, null, tint = barColor, modifier = Modifier.size(20.dp))
                 }
             }
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "${progress.direction} · ${progress.error ?: progress.title}",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = p.inkPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("${progress.direction} · ${progress.error ?: progress.title}", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = p.inkPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                     Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = meta,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = barColor
-                    )
+                    Text(meta, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = barColor)
                 }
-                LinearProgressIndicator(
-                    progress = { progress.progress.coerceIn(0f, 1f) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(CircleShape),
-                    color = barColor,
-                    trackColor = p.cardSubtle
-                )
+                LinearProgressIndicator(progress = { smoothProgress }, modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape), color = barColor, trackColor = p.cardSubtle)
             }
         }
     }
 }
 
 @Composable
-private fun ChecklistRow(
-    icon: ImageVector,
-    title: String,
-    subtitle: String,
-    actionLabel: String,
-    palette: ApplePalette,
-    onClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier
-                .size(34.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(palette.accent.copy(alpha = 0.12f)),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(icon, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
+private fun ChecklistRow(icon: ImageVector, title: String, subtitle: String, actionLabel: String, p: ApplePalette, onClick: () -> Unit) {
+    Row(modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(p.accent.copy(alpha = 0.12f)), contentAlignment = Alignment.Center) {
+            Icon(icon, null, tint = p.accent, modifier = Modifier.size(18.dp))
         }
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(title, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = palette.inkPrimary)
+            Text(title, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = p.inkPrimary)
             Spacer(Modifier.height(2.dp))
-            Text(subtitle, fontSize = 12.sp, color = palette.inkSecondary)
+            Text(subtitle, fontSize = 12.sp, color = p.inkSecondary)
         }
         Spacer(Modifier.width(10.dp))
-        Surface(
-            shape = CircleShape,
-            color = palette.accent.copy(alpha = 0.14f)
-        ) {
-            Text(
-                text = actionLabel,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = palette.accent,
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-            )
+        Surface(shape = CircleShape, color = p.accent.copy(alpha = 0.14f)) {
+            Text(actionLabel, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.accent, modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp))
         }
     }
 }
 
 @Composable
-private fun ReceivedFileRow(file: ReceivedFileEntry, palette: ApplePalette, onOpen: () -> Unit) {
+private fun ReceivedFileRow(file: ReceivedFileEntry, p: ApplePalette, onOpen: () -> Unit) {
     val context = LocalContext.current
     val icon = when {
         file.mimeType.startsWith("image/") -> Icons.Rounded.Image
@@ -1037,9 +594,8 @@ private fun ReceivedFileRow(file: ReceivedFileEntry, palette: ApplePalette, onOp
         val uri = file.savedUri
         if (uri != null && file.mimeType.startsWith("image/")) {
             runCatching {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
-                    BitmapFactory.decodeStream(stream, null, opts)?.asImageBitmap()
+                context.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = 8 })?.asImageBitmap()
                 }
             }.getOrNull()
         } else null
@@ -1049,160 +605,73 @@ private fun ReceivedFileRow(file: ReceivedFileEntry, palette: ApplePalette, onOp
         file.sizeBytes >= 1024 -> String.format("%.0f KB", file.sizeBytes / 1024.0)
         else -> "${file.sizeBytes} B"
     }
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onOpen)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
+    Row(modifier = Modifier.fillMaxWidth().clickable(onClick = onOpen).padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         if (thumbBitmap != null) {
-            Image(
-                bitmap = thumbBitmap,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(10.dp))
-            )
+            Image(bitmap = thumbBitmap, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)))
         } else {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(palette.accent.copy(alpha = 0.12f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(icon, contentDescription = null, tint = palette.accent, modifier = Modifier.size(20.dp))
+            Box(Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)).background(p.accent.copy(alpha = 0.12f)), contentAlignment = Alignment.Center) {
+                Icon(icon, null, tint = p.accent, modifier = Modifier.size(20.dp))
             }
         }
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = file.fileName,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                color = palette.inkPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = "$sizeStr · ${file.time}",
-                fontSize = 12.sp,
-                color = palette.inkSecondary
-            )
+            Text(file.fileName, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.inkPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("$sizeStr · ${file.time}", fontSize = 12.sp, color = p.inkSecondary)
         }
-        Icon(
-            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-            contentDescription = null,
-            tint = palette.accent,
-            modifier = Modifier.size(18.dp)
-        )
+        Icon(Icons.AutoMirrored.Rounded.OpenInNew, null, tint = p.accent, modifier = Modifier.size(18.dp))
     }
 }
 
 @Composable
-private fun RecentClipRow(clip: RecentClip, palette: ApplePalette, onTap: () -> Unit) {
+private fun RecentClipRow(clip: RecentClip, p: ApplePalette, onCopy: () -> Unit) {
     val fromMac = clip.sourceTag == "Mac"
     val canCopy = !clip.isFile && !clip.fullText.isNullOrEmpty()
     var expanded by remember { mutableStateOf(false) }
     var justCopied by remember { mutableStateOf(false) }
+    LaunchedEffect(justCopied) { if (justCopied) { delay(1500); justCopied = false } }
 
-    LaunchedEffect(justCopied) {
-        if (justCopied) {
-            delay(1500)
-            justCopied = false
-        }
-    }
-
-    val doCopy: () -> Unit = {
-        if (canCopy) {
-            justCopied = true
-            onTap()
-        }
-    }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .animateContentSize()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.Top
-    ) {
-        // Left + Center: 单击展开/收起全文（不触发复制）
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .clickable { expanded = !expanded },
-            verticalAlignment = Alignment.Top
-        ) {
+    Row(modifier = Modifier.fillMaxWidth().animateContentSize().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.Top) {
+        Row(modifier = Modifier.weight(1f).clickable { expanded = !expanded }, verticalAlignment = Alignment.Top) {
             Surface(
                 shape = RoundedCornerShape(7.dp),
-                color = if (fromMac) palette.accent.copy(alpha = 0.14f) else palette.green.copy(alpha = 0.14f),
+                color = if (fromMac) p.accent.copy(alpha = 0.14f) else p.green.copy(alpha = 0.14f),
                 modifier = Modifier.padding(top = 1.dp)
             ) {
-                Text(
-                    text = clip.sourceTag,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (fromMac) palette.accent else palette.green,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                )
+                Text(clip.sourceTag, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = if (fromMac) p.accent else p.green, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
             }
             Spacer(Modifier.width(10.dp))
             Text(
                 text = if (expanded && !clip.fullText.isNullOrEmpty()) clip.fullText else clip.preview,
                 fontSize = 14.sp,
                 lineHeight = 20.sp,
-                color = palette.inkPrimary,
+                color = p.inkPrimary,
                 maxLines = if (expanded) Int.MAX_VALUE else 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
         }
         Spacer(Modifier.width(10.dp))
-
-        // Right: 大号独立复制图标按钮 + 下方小字时间（仅点此处触发复制）
-        Column(
-            horizontalAlignment = Alignment.End,
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
+        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (canCopy) {
                 Box(
                     modifier = Modifier
                         .size(38.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(
-                            if (justCopied) palette.green.copy(alpha = 0.16f)
-                            else palette.cardSubtle.copy(alpha = 0.85f)
-                        )
-                        .clickable(onClick = doCopy),
+                        .background(if (justCopied) p.green.copy(alpha = 0.16f) else p.cardSubtle.copy(alpha = 0.85f))
+                        .clickable { justCopied = true; onCopy() },
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = if (justCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                        contentDescription = "复制",
-                        tint = if (justCopied) palette.green else palette.inkPrimary,
-                        modifier = Modifier.size(19.dp)
-                    )
+                    Icon(if (justCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy, "复制", tint = if (justCopied) p.green else p.inkPrimary, modifier = Modifier.size(19.dp))
                 }
             }
-            Text(
-                text = clip.time,
-                fontSize = 10.5.sp,
-                color = palette.inkSecondary
-            )
+            Text(clip.time, fontSize = 10.5.sp, color = p.inkSecondary)
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SettingsBottomSheet(
-    palette: ApplePalette,
-    onDismiss: () -> Unit,
-    onSavedAndReconnect: () -> Unit
-) {
+private fun SettingsBottomSheet(p: ApplePalette, onDismiss: () -> Unit, onSavedAndReconnect: () -> Unit) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var code by remember { mutableStateOf(NXLinkPrefs.masterKeyB64(context) ?: "") }
@@ -1212,147 +681,66 @@ private fun SettingsBottomSheet(
     var showClearConfirm by remember { mutableStateOf(false) }
     var showKeyPlain by remember { mutableStateOf(false) }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = palette.card,
-        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 22.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            Text(
-                text = "同步与安全设置",
-                fontSize = 19.sp,
-                fontWeight = FontWeight.Bold,
-                color = palette.inkPrimary
-            )
-
-            SettingSwitchRow(
-                title = "熄屏暂停同步",
-                subtitle = "锁屏后停止轮询剪贴板，省电且防误触",
-                checked = pauseScreenOff,
-                palette = palette,
-                onCheckedChange = {
-                    pauseScreenOff = it
-                    NXLinkPrefs.setPauseWhenScreenOff(context, it)
-                }
-            )
-
-            HorizontalDivider(color = palette.divider)
-
-            SettingSwitchRow(
-                title = "拦截密码管理器敏感条目",
-                subtitle = "普通密钥默认加密直传；仅拦截系统标记为敏感的密码",
-                checked = skipSensitive,
-                palette = palette,
-                onCheckedChange = {
-                    skipSensitive = it
-                    NXLinkPrefs.setSkipSensitive(context, it)
-                }
-            )
-
-            HorizontalDivider(color = palette.divider)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = p.card, shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)) {
+        Column(modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 22.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Text("同步与安全设置", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = p.inkPrimary)
+            SettingSwitchRow("熄屏暂停同步", "锁屏后停止轮询剪贴板，省电且防误触", pauseScreenOff, p) {
+                pauseScreenOff = it; NXLinkPrefs.setPauseWhenScreenOff(context, it)
+            }
+            HorizontalDivider(color = p.divider)
+            SettingSwitchRow("拦截密码管理器敏感条目", "普通密钥默认加密直传；仅拦截系统标记为敏感的密码", skipSensitive, p) {
+                skipSensitive = it; NXLinkPrefs.setSkipSensitive(context, it)
+            }
+            HorizontalDivider(color = p.divider)
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Mac 配对码（Keystore 加密存储）",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = palette.inkPrimary,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(
-                        onClick = {
-                            val cm = context.getSystemService(ClipboardManager::class.java)
-                            val pasted = cm?.primaryClip?.takeIf { it.itemCount > 0 }
-                                ?.getItemAt(0)?.text?.toString()?.trim()
-                            if (!pasted.isNullOrEmpty()) {
-                                code = pasted
-                                feedback = null
-                            }
-                        }
-                    ) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = palette.accent, modifier = Modifier.size(14.dp))
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Mac 配对码（Keystore 加密存储）", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.inkPrimary, modifier = Modifier.weight(1f))
+                    TextButton(onClick = {
+                        val pasted = context.getSystemService(ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.trim()
+                        if (!pasted.isNullOrEmpty()) { code = pasted; feedback = null }
+                    }) {
+                        Icon(Icons.Rounded.ContentCopy, null, tint = p.accent, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("粘贴", fontSize = 13.sp, color = palette.accent)
+                        Text("粘贴", fontSize = 13.sp, color = p.accent)
                     }
                 }
                 OutlinedTextField(
                     value = code,
-                    onValueChange = {
-                        code = it
-                        feedback = null
-                    },
+                    onValueChange = { code = it; feedback = null },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     visualTransformation = if (showKeyPlain) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
                         IconButton(onClick = { showKeyPlain = !showKeyPlain }) {
-                            Icon(
-                                imageVector = if (showKeyPlain) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = if (showKeyPlain) "隐藏配对码" else "显示配对码",
-                                tint = palette.inkSecondary
-                            )
+                            Icon(if (showKeyPlain) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, null, tint = p.inkSecondary)
                         }
                     },
                     shape = RoundedCornerShape(14.dp)
                 )
-                feedback?.let {
-                    Text(it, fontSize = 12.sp, color = palette.amber)
-                }
+                feedback?.let { Text(it, fontSize = 12.sp, color = p.amber) }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
                     onClick = { showClearConfirm = true },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp),
+                    modifier = Modifier.weight(1f).height(48.dp),
                     shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = palette.cardSubtle,
-                        contentColor = palette.inkPrimary
-                    ),
+                    colors = ButtonDefaults.buttonColors(p.cardSubtle, p.inkPrimary),
                     elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
-                ) {
-                    Text("清空", fontWeight = FontWeight.Medium)
-                }
+                ) { Text("清空", fontWeight = FontWeight.Medium) }
                 Button(
                     onClick = {
                         val trimmed = code.trim()
-                        if (!CryptoEngine.isMasterKeyValid(trimmed)) {
-                            feedback = "配对码格式不完整"
-                        } else {
-                            NXLinkPrefs.saveMasterKey(context, trimmed)
-                            onSavedAndReconnect()
-                        }
+                        if (!CryptoEngine.isMasterKeyValid(trimmed)) feedback = "配对码格式不完整"
+                        else { NXLinkPrefs.saveMasterKey(context, trimmed); onSavedAndReconnect() }
                     },
-                    modifier = Modifier
-                        .weight(2f)
-                        .height(48.dp),
+                    modifier = Modifier.weight(2f).height(48.dp),
                     shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = palette.accent,
-                        contentColor = Color.White
-                    ),
+                    colors = ButtonDefaults.buttonColors(p.accent, Color.White),
                     elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
-                ) {
-                    Text("保存并重连", fontWeight = FontWeight.SemiBold)
-                }
+                ) { Text("保存并重连", fontWeight = FontWeight.SemiBold) }
             }
-
             Spacer(Modifier.height(12.dp))
         }
     }
@@ -1372,44 +760,22 @@ private fun SettingsBottomSheet(
                         feedback = "已清空配对码"
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF3B30))
-                ) {
-                    Text("确认清空", color = Color.White)
-                }
+                ) { Text("确认清空", color = Color.White) }
             },
-            dismissButton = {
-                TextButton(onClick = { showClearConfirm = false }) {
-                    Text("取消")
-                }
-            }
+            dismissButton = { TextButton(onClick = { showClearConfirm = false }) { Text("取消") } }
         )
     }
 }
 
 @Composable
-private fun SettingSwitchRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    palette: ApplePalette,
-    onCheckedChange: (Boolean) -> Unit
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
+private fun SettingSwitchRow(title: String, subtitle: String, checked: Boolean, p: ApplePalette, onCheckedChange: (Boolean) -> Unit) {
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(modifier = Modifier.weight(1f)) {
-            Text(title, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = palette.inkPrimary)
+            Text(title, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = p.inkPrimary)
             Spacer(Modifier.height(2.dp))
-            Text(subtitle, fontSize = 12.sp, color = palette.inkSecondary)
+            Text(subtitle, fontSize = 12.sp, color = p.inkSecondary)
         }
         Spacer(Modifier.width(12.dp))
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
-                checkedTrackColor = palette.green
-            )
-        )
+        Switch(checked = checked, onCheckedChange = onCheckedChange, colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = p.green))
     }
 }

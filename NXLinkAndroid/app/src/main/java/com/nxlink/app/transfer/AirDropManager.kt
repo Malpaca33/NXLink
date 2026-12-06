@@ -3,6 +3,9 @@ package com.nxlink.app.transfer
 import android.content.ContentValues
 import android.content.Context
 import android.media.MediaScannerConnection
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Environment
 import android.os.SystemClock
@@ -41,6 +44,7 @@ import java.net.Socket
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 data class TransferProgress(
     val transferId: String,
@@ -60,15 +64,16 @@ class AirDropManager(
     private val clientProvider: () -> BleProximityClient?,
     private val onOutboundProgress: (TransferProgress?) -> Unit,
     private val onInboundProgress: (TransferProgress?) -> Unit,
-    private val onFileReceived: (fileName: String, mimeType: String, sizeBytes: Long, savedUri: Uri?, isClipImage: Boolean) -> Unit,
-    private val onFileSent: (fileName: String, count: Int) -> Unit
+    private val onFileReceived: (String, String, Long, Uri?, Boolean) -> Unit,
+    private val onFileSent: (String, Int) -> Unit
 ) {
-
     companion object {
         private const val TAG = "NXLinkAirDrop"
-        private const val BLE_CHUNK_BYTES = 65_536
+        private const val BLE_CHUNK_BYTES = 32_768
         private const val TCP_CHUNK_BYTES = 245_760
-        private const val TCP_CONNECT_TIMEOUT_MS = 700
+        private const val TCP_CONNECT_TIMEOUT_MS = 450
+        private const val TCP_PROBE_TIMEOUT_MS = 400
+        private const val TCP_PROBE_LEN = 16
         private const val DECISION_TIMEOUT_MS = 15_000L
         private const val MAX_BLE_TOTAL_BYTES = 50L * 1024 * 1024
 
@@ -78,14 +83,19 @@ class AirDropManager(
             bytesPerSec > 0 -> String.format("%.0f B/s", bytesPerSec)
             else -> ""
         }
+
+        fun isTailscaleIpv4(ip: String): Boolean {
+            val parts = ip.split(".")
+            if (parts.size != 4) return false
+            val a = parts[0].toIntOrNull() ?: return false
+            val b = parts[1].toIntOrNull() ?: return false
+            return a == 100 && b in 64..127
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private data class OutboundFile(
-        val descriptor: TransferFileDescriptor,
-        val localFile: File
-    )
+    private data class OutboundFile(val descriptor: TransferFileDescriptor, val localFile: File)
 
     private data class PendingOutbound(
         val transferId: String,
@@ -117,7 +127,7 @@ class AirDropManager(
         scope.launch {
             for (slice in inboundChunkQueue) {
                 runCatching { handleInboundChunk(slice) }
-                    .onFailure { Log.w(TAG, "handleInboundChunk error: ${it.message}") }
+                    .onFailure { Log.w(TAG, "inbound chunk error: ${it.message}") }
             }
         }
     }
@@ -127,16 +137,7 @@ class AirDropManager(
         scope.launch {
             val client = clientProvider()
             if (client == null || client.currentState != BleProximityClient.LinkState.ACTIVE) {
-                onOutboundProgress(
-                    TransferProgress(
-                        transferId = "err",
-                        title = "请先连接到 Mac",
-                        direction = "正在发送",
-                        transport = "未连接",
-                        progress = 0f,
-                        error = "当前未连接到 Mac"
-                    )
-                )
+                onOutboundProgress(TransferProgress("err", "请先连接到 Mac", "正在发送", "未连接", 0f, error = "当前未连接到 Mac"))
                 return@launch
             }
 
@@ -147,18 +148,14 @@ class AirDropManager(
 
             try {
                 onOutboundProgress(TransferProgress(transferId, "正在准备 ${uris.size} 个项目…", "正在发送", "准备中", 0.02f))
-
                 uris.forEachIndexed { idx, uri ->
                     val (name, mime) = queryMeta(uri)
                     val dest = File(stagingDir, "${idx}_$name")
                     val digest = MessageDigest.getInstance("SHA-256")
                     var size = 0L
-                    val inputStream = if (uri.scheme == "file" && uri.path != null) {
-                        FileInputStream(File(uri.path!!))
-                    } else {
-                        context.contentResolver.openInputStream(uri)
-                    }
-                    inputStream?.use { input ->
+                    val stream = if (uri.scheme == "file" && uri.path != null) FileInputStream(File(uri.path!!))
+                    else context.contentResolver.openInputStream(uri)
+                    stream?.use { input ->
                         BufferedOutputStream(FileOutputStream(dest), 65_536).use { out ->
                             val buf = ByteArray(65_536)
                             while (true) {
@@ -173,14 +170,8 @@ class AirDropManager(
                     if (uri.scheme == "file" && uri.path?.contains("/share_stage/") == true) {
                         runCatching { File(uri.path!!).delete() }
                     }
-
                     val sha = digest.digest().joinToString("") { "%02x".format(it) }
-                    stagedFiles.add(
-                        OutboundFile(
-                            descriptor = TransferFileDescriptor(idx, name, mime, size, sha),
-                            localFile = dest
-                        )
-                    )
+                    stagedFiles.add(OutboundFile(TransferFileDescriptor(idx, name, mime, size, sha), dest))
                 }
 
                 if (stagedFiles.isEmpty()) {
@@ -189,13 +180,12 @@ class AirDropManager(
                 }
 
                 val thumbPath = stagedFiles.firstOrNull { it.descriptor.mimeType.startsWith("image/") }?.localFile?.absolutePath
-
                 val (lanIps, vpnIps) = collectLocalIps()
                 var serverSocket: ServerSocket? = null
                 var tcpPort = 0
                 runCatching {
                     val ss = ServerSocket(0)
-                    ss.soTimeout = 5_000
+                    ss.soTimeout = 4_000
                     ss.receiveBufferSize = 512 * 1024
                     serverSocket = ss
                     tcpPort = ss.localPort
@@ -218,70 +208,37 @@ class AirDropManager(
                 else "${stagedFiles[0].descriptor.fileName} 等 ${stagedFiles.size} 项"
 
                 onOutboundProgress(
-                    TransferProgress(
-                        transferId = transferId,
-                        title = displayTitle,
-                        direction = "正在发送",
-                        transport = "协商通道",
-                        progress = 0.04f,
-                        batchLabel = if (stagedFiles.size > 1) "0/${stagedFiles.size}" else "",
-                        thumbnailPath = thumbPath
-                    )
+                    TransferProgress(transferId, displayTitle, "正在发送", "协商中", 0.04f, batchLabel = batchTag(0, stagedFiles.size), thumbnailPath = thumbPath)
                 )
 
-                if (!client.sendTransferOffer(offer)) {
-                    throw IllegalStateException("发送传输请求失败")
-                }
-
-                val decision = withTimeoutOrNull(DECISION_TIMEOUT_MS) {
-                    pending.decisionDeferred.await()
-                } ?: throw IllegalStateException("Mac 响应超时")
-
-                if (!decision.accepted) {
-                    throw IllegalStateException(decision.reason ?: "对方已拒绝")
-                }
+                if (!client.sendTransferOffer(offer)) throw IllegalStateException("发送传输请求失败")
+                val decision = withTimeoutOrNull(DECISION_TIMEOUT_MS) { pending.decisionDeferred.await() }
+                    ?: throw IllegalStateException("Mac 响应超时")
+                if (!decision.accepted) throw IllegalStateException(decision.reason ?: "对方已拒绝")
 
                 val useTcp = decision.reason == "tcp" && serverSocket != null
                 val startedAt = SystemClock.elapsedRealtime()
                 val totalBytes = stagedFiles.sumOf { it.descriptor.sizeBytes }.coerceAtLeast(1L)
 
                 if (useTcp) {
-                    streamOutboundViaTcp(client, pending, displayTitle, thumbPath, startedAt, totalBytes)
+                    streamOutbound(client, pending, displayTitle, thumbPath, startedAt, totalBytes, viaTcp = true)
                 } else {
                     serverSocket?.let { runCatching { it.close() } }
-                    streamOutboundViaBle(client, pending, displayTitle, thumbPath, startedAt, totalBytes)
+                    streamOutbound(client, pending, displayTitle, thumbPath, startedAt, totalBytes, viaTcp = false)
                 }
 
                 val elapsedSec = ((SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(50L)) / 1000.0
                 val avgSpeed = formatSpeed(totalBytes / elapsedSec)
-                Log.i(TAG, "批量发送完成 count=${stagedFiles.size} bytes=$totalBytes elapsed=${String.format("%.2f", elapsedSec)}s speed=$avgSpeed via=${if (useTcp) "TCP" else "BLE-2M"}")
+                val label = if (useTcp) "高速通道" else "蓝牙直连"
+                Log.i(TAG, "发送完成 count=${stagedFiles.size} bytes=$totalBytes speed=$avgSpeed via=$label")
 
                 onFileSent(displayTitle, stagedFiles.size)
                 onOutboundProgress(
-                    TransferProgress(
-                        transferId = transferId,
-                        title = displayTitle,
-                        direction = "已发送",
-                        transport = if (useTcp) "高速直连" else "蓝牙兜底",
-                        progress = 1f,
-                        speedLabel = avgSpeed,
-                        batchLabel = if (stagedFiles.size > 1) "${stagedFiles.size}/${stagedFiles.size}" else "",
-                        thumbnailPath = thumbPath,
-                        completed = true
-                    )
+                    TransferProgress(transferId, displayTitle, "已发送", label, 1f, avgSpeed, batchTag(stagedFiles.size, stagedFiles.size), thumbPath, completed = true)
                 )
             } catch (e: Exception) {
                 Log.w(TAG, "sendUris failed: ${e.message}")
-                onOutboundProgress(
-                    TransferProgress(
-                        transferId = transferId,
-                        title = "传输未完成",
-                        direction = "正在发送",
-                        transport = "失败",
-                        progress = 0f,
-                        error = e.message ?: "发送失败"
-                    )
-                )
+                onOutboundProgress(TransferProgress(transferId, "传输未完成", "正在发送", "失败", 0f, error = e.message ?: "发送失败"))
             } finally {
                 pendingOutbound.remove(transferId)?.serverSocket?.let { runCatching { it.close() } }
                 runCatching { stagingDir.deleteRecursively() }
@@ -289,25 +246,44 @@ class AirDropManager(
         }
     }
 
-    private suspend fun streamOutboundViaTcp(
+    private suspend fun streamOutbound(
         client: BleProximityClient,
         pending: PendingOutbound,
         displayTitle: String,
         thumbPath: String?,
         startedAt: Long,
-        totalBytes: Long
+        totalBytes: Long,
+        viaTcp: Boolean
     ) = withContext(Dispatchers.IO) {
+        if (!viaTcp && totalBytes > MAX_BLE_TOTAL_BYTES) {
+            throw IllegalStateException("文件超过 50MB，请插 USB 或连 Wi-Fi")
+        }
         val key = client.activeSessionKey() ?: throw IllegalStateException("会话密钥不可用")
-        val ss = pending.serverSocket ?: throw IllegalStateException("TCP 监听不可用")
-        val sock = ss.accept()
-        sock.tcpNoDelay = true
-        sock.sendBufferSize = 512 * 1024
-        sock.use { s ->
-            val out = BufferedOutputStream(s.getOutputStream(), 256 * 1024)
-            var sent = 0L
-            val buf = ByteArray(TCP_CHUNK_BYTES)
-            val totalCount = pending.files.size
+        val sock = if (viaTcp) {
+            val s = pending.serverSocket!!.accept()
+            s.tcpNoDelay = true
+            s.sendBufferSize = 512 * 1024
+            s.soTimeout = TCP_PROBE_TIMEOUT_MS
+            val probe = expectedTcpProbe(key, pending.transferId)
+            val peerProbe = ByteArray(TCP_PROBE_LEN)
+            val read = readExact(s.getInputStream(), peerProbe)
+            if (read != TCP_PROBE_LEN || !CryptoEngine.constantTimeEquals(probe, peerProbe)) {
+                runCatching { s.close() }
+                throw IllegalStateException("高速通道校验失败")
+            }
+            s.getOutputStream().write(probe)
+            s.getOutputStream().flush()
+            s
+        } else null
 
+        val tcpOut = sock?.let { BufferedOutputStream(it.getOutputStream(), 256 * 1024) }
+        val chunkSize = if (viaTcp) TCP_CHUNK_BYTES else BLE_CHUNK_BYTES
+        val transportLabel = if (viaTcp) "高速通道" else "蓝牙直连"
+        val buf = ByteArray(chunkSize)
+        var sent = 0L
+        var lastEmit = 0L
+
+        try {
             pending.files.forEachIndexed { idx, item ->
                 var chunkIndex = 0
                 BufferedInputStream(FileInputStream(item.localFile), 256 * 1024).use { input ->
@@ -315,70 +291,37 @@ class AirDropManager(
                         val r = input.read(buf)
                         if (r <= 0) break
                         val slice = if (r == buf.size) buf else buf.copyOf(r)
-                        val plain = StreamChunkCodec.encode(pending.transferId, item.descriptor.fileIndex, chunkIndex++, slice)
-                        val frame = CryptoEngine.sealFrame(FrameType.STREAM_CHUNK, plain, key)
-                        out.write(frame)
+                        if (tcpOut != null) {
+                            val plain = StreamChunkCodec.encode(pending.transferId, item.descriptor.fileIndex, chunkIndex++, slice)
+                            tcpOut.write(CryptoEngine.sealFrame(FrameType.STREAM_CHUNK, plain, key))
+                        } else {
+                            val ok = client.sendStreamChunk(pending.transferId, item.descriptor.fileIndex, chunkIndex++, slice)
+                            if (!ok) throw IllegalStateException("蓝牙链路中断")
+                        }
                         sent += r
-                        val sec = ((SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(50L)) / 1000.0
-                        onOutboundProgress(
-                            TransferProgress(
-                                transferId = pending.transferId,
-                                title = displayTitle,
-                                direction = "正在发送",
-                                transport = "高速直连",
-                                progress = (sent.toFloat() / totalBytes).coerceIn(0.05f, 0.99f),
-                                speedLabel = formatSpeed(sent / sec),
-                                batchLabel = if (totalCount > 1) "${idx + 1}/$totalCount" else "",
-                                thumbnailPath = thumbPath
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastEmit >= 110L || sent >= totalBytes) {
+                            lastEmit = now
+                            val sec = ((now - startedAt).coerceAtLeast(50L)) / 1000.0
+                            onOutboundProgress(
+                                TransferProgress(
+                                    pending.transferId,
+                                    displayTitle,
+                                    "正在发送",
+                                    transportLabel,
+                                    (sent.toFloat() / totalBytes).coerceIn(0.05f, 0.99f),
+                                    formatSpeed(sent / sec),
+                                    batchTag(idx + 1, pending.files.size),
+                                    thumbPath
+                                )
                             )
-                        )
+                        }
                     }
                 }
             }
-            out.flush()
-        }
-    }
-
-    private suspend fun streamOutboundViaBle(
-        client: BleProximityClient,
-        pending: PendingOutbound,
-        displayTitle: String,
-        thumbPath: String?,
-        startedAt: Long,
-        totalBytes: Long
-    ) {
-        if (totalBytes > MAX_BLE_TOTAL_BYTES) {
-            throw IllegalStateException("文件超过 50MB，请连同一 Wi-Fi 后发送")
-        }
-        var sent = 0L
-        val buf = ByteArray(BLE_CHUNK_BYTES)
-        val totalCount = pending.files.size
-
-        pending.files.forEachIndexed { idx, item ->
-            var chunkIndex = 0
-            BufferedInputStream(FileInputStream(item.localFile), 128 * 1024).use { input ->
-                while (true) {
-                    val r = input.read(buf)
-                    if (r <= 0) break
-                    val slice = if (r == buf.size) buf else buf.copyOf(r)
-                    val ok = client.sendStreamChunk(pending.transferId, item.descriptor.fileIndex, chunkIndex++, slice)
-                    if (!ok) throw IllegalStateException("蓝牙链路中断")
-                    sent += r
-                    val sec = ((SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(100L)) / 1000.0
-                    onOutboundProgress(
-                        TransferProgress(
-                            transferId = pending.transferId,
-                            title = displayTitle,
-                            direction = "正在发送",
-                            transport = "蓝牙兜底",
-                            progress = (sent.toFloat() / totalBytes).coerceIn(0.05f, 0.99f),
-                            speedLabel = formatSpeed(sent / sec),
-                            batchLabel = if (totalCount > 1) "${idx + 1}/$totalCount" else "",
-                            thumbnailPath = thumbPath
-                        )
-                    )
-                }
-            }
+            tcpOut?.flush()
+        } finally {
+            sock?.let { runCatching { it.close() } }
         }
     }
 
@@ -393,95 +336,115 @@ class AirDropManager(
     fun onTransferOffer(offer: TransferOfferMessage) {
         scope.launch {
             val client = clientProvider() ?: return@launch
+            val key = client.activeSessionKey() ?: return@launch
             client.requestHighSpeedLink(true)
             val tempDir = File(context.cacheDir, "airdrop_in/${offer.transferId}").apply { mkdirs() }
 
-            val candidateIps = (listOf("127.0.0.1") + offer.lanIps + offer.vpnIps).distinct()
-            val tcpSocket = if (offer.tcpPort > 0) raceTcpConnect(candidateIps, offer.tcpPort) else null
-            val isUsb = tcpSocket?.inetAddress?.hostAddress == "127.0.0.1"
-            val transport = if (isUsb) "USB 高速" else if (tcpSocket != null) "Wi-Fi 高速" else "蓝牙兜底"
+            val wifiNet = activeWifiNetwork()
+            val candidates = ArrayList<Pair<String, Network?>>()
+            if (offer.lanIps.contains("127.0.0.1")) {
+                candidates.add("127.0.0.1" to null)
+            }
+            if (wifiNet != null) {
+                offer.lanIps.filter { it != "127.0.0.1" }.forEach { candidates.add(it to wifiNet) }
+            }
+            offer.vpnIps.filter { isTailscaleIpv4(it) }.forEach { candidates.add(it to null) }
+
+            val tcpResult = if (offer.tcpPort > 0 && candidates.isNotEmpty()) {
+                raceVerifiedTcpConnect(candidates, offer.tcpPort, key, offer.transferId)
+            } else null
+
+            val transport = when {
+                tcpResult == null -> "蓝牙直连"
+                tcpResult.first == "127.0.0.1" -> "USB 高速"
+                else -> "Wi-Fi 高速"
+            }
             val session = InboundSession(offer, transport, tempDir)
             inboundSessions[offer.transferId] = session
 
             client.sendTransferDecision(
-                TransferDecisionMessage(
-                    transferId = offer.transferId,
-                    accepted = true,
-                    reason = if (tcpSocket != null) "tcp" else "ble"
-                )
+                TransferDecisionMessage(offer.transferId, accepted = true, reason = if (tcpResult != null) "tcp" else "ble")
             )
 
             val title = offer.files.firstOrNull()?.fileName ?: "接收文件"
             onInboundProgress(
-                TransferProgress(
-                    transferId = offer.transferId,
-                    title = title,
-                    direction = "正在接收",
-                    transport = transport,
-                    progress = 0.02f,
-                    batchLabel = if (offer.files.size > 1) "0/${offer.files.size}" else ""
-                )
+                TransferProgress(offer.transferId, title, "正在接收", transport, 0.02f, batchLabel = batchTag(0, offer.files.size))
             )
 
-            if (tcpSocket != null) {
-                receiveViaTcp(tcpSocket, session, client)
+            if (tcpResult != null) {
+                receiveViaTcp(tcpResult.second, session, key)
             }
         }
     }
 
-    private suspend fun raceTcpConnect(ips: List<String>, port: Int): Socket? = withContext(Dispatchers.IO) {
-        if (ips.isEmpty()) return@withContext null
-        val winner = CompletableDeferred<Socket?>()
-        val remaining = java.util.concurrent.atomic.AtomicInteger(ips.size)
-        val jobs = ips.map { ip ->
+    private suspend fun raceVerifiedTcpConnect(
+        candidates: List<Pair<String, Network?>>,
+        port: Int,
+        sessionKey: ByteArray,
+        transferId: String
+    ): Pair<String, Socket>? = withContext(Dispatchers.IO) {
+        val probe = expectedTcpProbe(sessionKey, transferId)
+        val winner = CompletableDeferred<Pair<String, Socket>?>()
+        val remaining = AtomicInteger(candidates.size)
+
+        val jobs = candidates.map { (ip, net) ->
             async {
-                val sock = runCatching {
-                    Socket().apply {
-                        tcpNoDelay = true
-                        receiveBufferSize = 512 * 1024
-                        connect(InetSocketAddress(ip, port), TCP_CONNECT_TIMEOUT_MS)
-                        soTimeout = 15_000
+                val verifiedSock = runCatching {
+                    val sock = Socket()
+                    net?.bindSocket(sock)
+                    sock.tcpNoDelay = true
+                    sock.receiveBufferSize = 512 * 1024
+                    sock.connect(InetSocketAddress(ip, port), TCP_CONNECT_TIMEOUT_MS)
+                    sock.soTimeout = TCP_PROBE_TIMEOUT_MS
+                    sock.getOutputStream().write(probe)
+                    sock.getOutputStream().flush()
+                    val reply = ByteArray(TCP_PROBE_LEN)
+                    val n = readExact(sock.getInputStream(), reply)
+                    if (n == TCP_PROBE_LEN && CryptoEngine.constantTimeEquals(probe, reply)) {
+                        sock.soTimeout = 15_000
+                        sock
+                    } else {
+                        runCatching { sock.close() }
+                        null
                     }
                 }.getOrNull()
-                if (sock != null) {
-                    if (!winner.complete(sock)) runCatching { sock.close() }
+
+                if (verifiedSock != null) {
+                    if (!winner.complete(ip to verifiedSock)) runCatching { verifiedSock.close() }
                 } else if (remaining.decrementAndGet() == 0) {
                     winner.complete(null)
                 }
             }
         }
-        val result = withTimeoutOrNull(TCP_CONNECT_TIMEOUT_MS.toLong() + 150L) {
+
+        val result = withTimeoutOrNull((TCP_CONNECT_TIMEOUT_MS + TCP_PROBE_TIMEOUT_MS + 150).toLong()) {
             winner.await()
         }
         jobs.forEach { it.cancel() }
         result
     }
 
-    private suspend fun receiveViaTcp(sock: Socket, session: InboundSession, client: BleProximityClient) {
-        withContext(Dispatchers.IO) {
-            try {
-                val key = client.activeSessionKey() ?: throw IllegalStateException("会话密钥不可用")
-                val decoder = FrameDecoder()
-                val buf = ByteArray(131_072)
-                sock.use { s ->
-                    val input = s.getInputStream()
-                    while (inboundSessions.containsKey(session.offer.transferId)) {
-                        val r = input.read(buf)
-                        if (r < 0) break
-                        if (r == 0) continue
-                        for (frame in decoder.append(buf, 0, r)) {
-                            if (frame.type == FrameType.STREAM_CHUNK) {
-                                val plain = CryptoEngine.open(frame.payload, key)
-                                val slice = StreamChunkCodec.decode(plain)
-                                handleInboundChunk(slice)
-                            }
+    private suspend fun receiveViaTcp(sock: Socket, session: InboundSession, key: ByteArray) = withContext(Dispatchers.IO) {
+        try {
+            val decoder = FrameDecoder()
+            val buf = ByteArray(131_072)
+            sock.use { s ->
+                val input = s.getInputStream()
+                while (inboundSessions.containsKey(session.offer.transferId)) {
+                    val r = input.read(buf)
+                    if (r < 0) break
+                    if (r == 0) continue
+                    for (frame in decoder.append(buf, 0, r)) {
+                        if (frame.type == FrameType.STREAM_CHUNK) {
+                            val plain = CryptoEngine.open(frame.payload, key)
+                            handleInboundChunk(StreamChunkCodec.decode(plain))
                         }
                     }
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "TCP receive error: ${e.message}")
-                cleanupInbound(session.offer.transferId)
             }
+        } catch (e: Exception) {
+            Log.w(TAG, "TCP receive error: ${e.message}")
+            cleanupInbound(session.offer.transferId)
         }
     }
 
@@ -510,20 +473,20 @@ class AirDropManager(
         }
 
         val nowMs = SystemClock.elapsedRealtime()
-        val elapsedSec = ((nowMs - session.startedAtMs).coerceAtLeast(100L)) / 1000.0
+        val elapsedSec = ((nowMs - session.startedAtMs).coerceAtLeast(50L)) / 1000.0
         val speed = formatSpeed(session.receivedBytes / elapsedSec)
         val progress = (session.receivedBytes.toFloat() / session.totalBytes).coerceIn(0.02f, 0.99f)
-        if (nowMs - session.lastProgressEmitMs >= 120L || written >= desc.sizeBytes) {
+        if (nowMs - session.lastProgressEmitMs >= 110L || written >= desc.sizeBytes) {
             session.lastProgressEmitMs = nowMs
             onInboundProgress(
                 TransferProgress(
-                    transferId = session.offer.transferId,
-                    title = desc.fileName,
-                    direction = "正在接收",
-                    transport = session.transport,
-                    progress = progress,
-                    speedLabel = speed,
-                    batchLabel = if (session.offer.files.size > 1) "${session.completedFiles}/${session.offer.files.size}" else ""
+                    session.offer.transferId,
+                    desc.fileName,
+                    "正在接收",
+                    session.transport,
+                    progress,
+                    speed,
+                    batchTag(session.completedFiles, session.offer.files.size)
                 )
             )
         }
@@ -534,38 +497,28 @@ class AirDropManager(
                 session.completedFiles += 1
             }
             val tmpFile = session.fileTemps[slice.fileIndex] ?: return
-            val actualSha = sha256File(tmpFile)
-            val verified = actualSha.equals(desc.sha256Hex, ignoreCase = true)
-
+            val verified = sha256File(tmpFile).equals(desc.sha256Hex, ignoreCase = true)
             val savedUri = if (verified) saveToMediaStore(tmpFile, desc.fileName, desc.mimeType) else null
+
             clientProvider()?.sendStreamAck(
-                StreamAckMessage(
-                    transferId = session.offer.transferId,
-                    fileIndex = desc.fileIndex,
-                    verified = verified,
-                    error = if (verified) null else "SHA-256 校验失败"
-                )
+                StreamAckMessage(session.offer.transferId, desc.fileIndex, verified, if (verified) null else "SHA-256 校验失败")
             )
 
             if (verified) {
-                val isClipImg = session.offer.kind == "clipboard_image"
-                onFileReceived(desc.fileName, desc.mimeType, desc.sizeBytes, savedUri, isClipImg)
+                onFileReceived(desc.fileName, desc.mimeType, desc.sizeBytes, savedUri, session.offer.kind == "clipboard_image")
             }
 
-            val allDone = session.offer.files.all { f ->
-                (session.fileWritten[f.fileIndex] ?: 0L) >= f.sizeBytes
-            }
-            if (allDone) {
-                Log.i(TAG, "批量接收完成 count=${session.offer.files.size} bytes=${session.totalBytes} speed=$speed via=${session.transport}")
+            if (session.offer.files.all { (session.fileWritten[it.fileIndex] ?: 0L) >= it.sizeBytes }) {
+                Log.i(TAG, "接收完成 count=${session.offer.files.size} bytes=${session.totalBytes} speed=$speed via=${session.transport}")
                 onInboundProgress(
                     TransferProgress(
-                        transferId = session.offer.transferId,
-                        title = desc.fileName,
-                        direction = "已接收",
-                        transport = session.transport,
-                        progress = 1f,
-                        speedLabel = speed,
-                        batchLabel = if (session.offer.files.size > 1) "${session.offer.files.size}/${session.offer.files.size}" else "",
+                        session.offer.transferId,
+                        desc.fileName,
+                        "已接收",
+                        session.transport,
+                        1f,
+                        speed,
+                        batchTag(session.offer.files.size, session.offer.files.size),
                         completed = true
                     )
                 )
@@ -583,6 +536,50 @@ class AirDropManager(
         runCatching { session.tempDir.deleteRecursively() }
     }
 
+    private fun expectedTcpProbe(sessionKey: ByteArray, transferId: String): ByteArray =
+        CryptoEngine.authHmac(sessionKey, "TCP:$transferId").copyOf(TCP_PROBE_LEN)
+
+    private fun readExact(input: java.io.InputStream, dest: ByteArray): Int {
+        var total = 0
+        while (total < dest.size) {
+            val r = input.read(dest, total, dest.size - total)
+            if (r <= 0) break
+            total += r
+        }
+        return total
+    }
+
+    private fun activeWifiNetwork(): Network? {
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
+        return cm.allNetworks.firstOrNull { net ->
+            val caps = cm.getNetworkCapabilities(net)
+            caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        }
+    }
+
+    private fun collectLocalIps(): Pair<List<String>, List<String>> {
+        val lan = ArrayList<String>()
+        val vpn = ArrayList<String>()
+        val hasWifi = activeWifiNetwork() != null
+        runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return lan to vpn
+            for (iface in ifaces) {
+                if (!iface.isUp || iface.isLoopback) continue
+                val n = iface.name.lowercase()
+                for (addr in iface.inetAddresses) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val host = addr.hostAddress ?: continue
+                        when {
+                            hasWifi && (n.startsWith("wlan") || n.startsWith("eth") || n.startsWith("ap")) -> lan.add(host)
+                            isTailscaleIpv4(host) -> vpn.add(host)
+                        }
+                    }
+                }
+            }
+        }
+        return lan to vpn
+    }
+
     private fun saveToMediaStore(source: File, fileName: String, mimeType: String): Uri? {
         val isImage = mimeType.startsWith("image/", ignoreCase = true)
         val isVideo = mimeType.startsWith("video/", ignoreCase = true)
@@ -591,10 +588,7 @@ class AirDropManager(
             isVideo -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
             else -> MediaStore.Downloads.EXTERNAL_CONTENT_URI
         }
-        val relPath = when {
-            isImage || isVideo -> "${Environment.DIRECTORY_DCIM}/NXLink"
-            else -> "${Environment.DIRECTORY_DOWNLOADS}/NXLink"
-        }
+        val relPath = if (isImage || isVideo) "${Environment.DIRECTORY_DCIM}/NXLink" else "${Environment.DIRECTORY_DOWNLOADS}/NXLink"
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
             put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
@@ -604,19 +598,14 @@ class AirDropManager(
         val resolver = context.contentResolver
         val uri = resolver.insert(collection, values) ?: return null
         return try {
-            resolver.openOutputStream(uri)?.use { out ->
-                FileInputStream(source).use { it.copyTo(out) }
-            }
+            resolver.openOutputStream(uri)?.use { out -> FileInputStream(source).use { it.copyTo(out) } }
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
-
-            // Trigger immediate MediaScanner refresh so native Gallery shows it instantly
             val realPath = File(Environment.getExternalStorageDirectory(), "$relPath/$fileName").absolutePath
             runCatching { MediaScannerConnection.scanFile(context, arrayOf(realPath), arrayOf(mimeType), null) }
             uri
         } catch (e: Exception) {
-            Log.w(TAG, "saveToMediaStore failed: ${e.message}")
             runCatching { resolver.delete(uri, null, null) }
             null
         }
@@ -629,13 +618,12 @@ class AirDropManager(
             return name to guessMime(name)
         }
         var name = "file_${System.currentTimeMillis()}"
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { c ->
-                if (c.moveToFirst()) {
-                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) c.getString(idx)?.takeIf { it.isNotBlank() }?.let { name = it }
-                }
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) c.getString(idx)?.takeIf { it.isNotBlank() }?.let { name = it }
             }
+        }
         val mime = context.contentResolver.getType(uri) ?: guessMime(name)
         return name to mime
     }
@@ -649,7 +637,6 @@ class AirDropManager(
         "mp4" -> "video/mp4"
         "mov" -> "video/quicktime"
         "mp3" -> "audio/mpeg"
-        "wav" -> "audio/wav"
         "pdf" -> "application/pdf"
         "txt", "md" -> "text/plain"
         "zip" -> "application/zip"
@@ -670,25 +657,5 @@ class AirDropManager(
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun collectLocalIps(): Pair<List<String>, List<String>> {
-        val lan = ArrayList<String>()
-        val vpn = ArrayList<String>()
-        runCatching {
-            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return lan to vpn
-            for (iface in ifaces) {
-                if (!iface.isUp || iface.isLoopback) continue
-                val n = iface.name.lowercase()
-                for (addr in iface.inetAddresses) {
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        val host = addr.hostAddress ?: continue
-                        when {
-                            n.startsWith("wlan") || n.startsWith("eth") || n.startsWith("ap") -> lan.add(host)
-                            n.startsWith("tun") || n.startsWith("tailscale") -> vpn.add(host)
-                        }
-                    }
-                }
-            }
-        }
-        return lan to vpn
-    }
+    private fun batchTag(done: Int, total: Int): String = if (total > 1) "$done/$total" else ""
 }
