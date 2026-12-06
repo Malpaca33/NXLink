@@ -182,8 +182,7 @@ class SmartClipboardProvider(
 
     private fun isClipSensitive(clip: ClipData): Boolean {
         val extras = clip.description?.extras ?: return false
-        return extras.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) ||
-            extras.getBoolean(EXTRA_IS_SENSITIVE, false)
+        return extras.getBoolean(EXTRA_IS_SENSITIVE, false)
     }
 
     private fun readClipData(): ClipData? =

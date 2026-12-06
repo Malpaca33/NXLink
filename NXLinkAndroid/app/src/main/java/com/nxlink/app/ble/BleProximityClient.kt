@@ -18,6 +18,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Build
 import android.os.ParcelUuid
 import android.os.SystemClock
 import android.util.Log
@@ -341,6 +342,18 @@ class BleProximityClient(
                     g.readCharacteristic(ch)
                 }
                 override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray, status: Int) {
+                    handlePsmRead(g, value, status)
+                }
+
+                @Suppress("DEPRECATION")
+                @Deprecated("Deprecated in Java")
+                override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                        handlePsmRead(g, c.value ?: ByteArray(0), status)
+                    }
+                }
+
+                private fun handlePsmRead(g: BluetoothGatt, value: ByteArray, status: Int) {
                     if (!cont.isActive) { runCatching { g.disconnect(); g.close() }; return }
                     if (status == BluetoothGatt.GATT_SUCCESS && value.size == 2) {
                         cont.resume((((value[0].toInt() and 0xFF) shl 8) or (value[1].toInt() and 0xFF)) to g)
@@ -483,7 +496,16 @@ class BleProximityClient(
 
     private fun registerAdapterReceiver() {
         if (receiverRegistered) return
-        runCatching { context.registerReceiver(adapterReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), Context.RECEIVER_NOT_EXPORTED); receiverRegistered = true }
+        runCatching {
+            val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(adapterReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                context.registerReceiver(adapterReceiver, filter)
+            }
+            receiverRegistered = true
+        }
     }
 
     private fun unregisterAdapterReceiver() {

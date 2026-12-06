@@ -253,7 +253,12 @@ class NXLinkDaemonService : Service() {
                 if (!latest.isNullOrEmpty() && ::clipboard.isInitialized) clipboard.applyRemoteText(latest)
             }
             ACTION_SEND_URIS -> {
-                val uris = intent.getParcelableArrayListExtra(EXTRA_URIS, Uri::class.java)
+                val uris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(EXTRA_URIS, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra(EXTRA_URIS)
+                }
                 if (!uris.isNullOrEmpty() && ::airDrop.isInitialized) airDrop.sendUris(uris)
             }
             ACTION_RELOAD_CONFIG -> {
