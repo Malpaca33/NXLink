@@ -57,19 +57,21 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPasteGo
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VideoFile
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -212,6 +214,14 @@ private fun HomeScreen(p: ApplePalette) {
     var batteryWhitelisted by remember { mutableStateOf(true) }
     var showSettings by remember { mutableStateOf(false) }
     var toast by remember { mutableStateOf<String?>(null) }
+    var armedPushClip by remember { mutableStateOf(false) }
+
+    LaunchedEffect(armedPushClip) {
+        if (armedPushClip) {
+            delay(3000)
+            armedPushClip = false
+        }
+    }
 
     val permissions = remember {
         arrayOf(
@@ -502,15 +512,20 @@ private fun HomeScreen(p: ApplePalette) {
                 ActionTile(
                     modifier = Modifier.weight(1f),
                     icon = Icons.Rounded.ContentPasteGo,
-                    title = "推送剪贴板",
-                    subtitle = "立刻发当前文本或密钥",
-                    accent = p.green,
+                    title = if (armedPushClip) "再点一次确认" else "推送剪贴板",
+                    subtitle = if (armedPushClip) "将立刻发到 Mac" else "双击确认防误发",
+                    accent = if (armedPushClip) p.amber else p.green,
                     palette = p,
                     enabled = state == LinkState.ACTIVE,
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        NXLinkDaemonService.sendCurrentClipboardNow(context)
-                        toast = "已推送当前剪贴板"
+                        if (!armedPushClip) {
+                            armedPushClip = true
+                        } else {
+                            armedPushClip = false
+                            NXLinkDaemonService.sendCurrentClipboardNow(context)
+                            toast = "已推送当前剪贴板到 Mac"
+                        }
                     }
                 )
             }
@@ -1000,7 +1015,7 @@ private fun ReceivedFileRow(file: ReceivedFileEntry, palette: ApplePalette, onOp
             )
         }
         Icon(
-            imageVector = Icons.Rounded.OpenInNew,
+            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
             contentDescription = null,
             tint = palette.accent,
             modifier = Modifier.size(18.dp)
@@ -1011,32 +1026,86 @@ private fun ReceivedFileRow(file: ReceivedFileEntry, palette: ApplePalette, onOp
 @Composable
 private fun RecentClipRow(clip: RecentClip, palette: ApplePalette, onTap: () -> Unit) {
     val fromMac = clip.sourceTag == "Mac"
+    val canCopy = !clip.isFile && !clip.fullText.isNullOrEmpty()
+    var justCopied by remember { mutableStateOf(false) }
+
+    LaunchedEffect(justCopied) {
+        if (justCopied) {
+            delay(1500)
+            justCopied = false
+        }
+    }
+
+    val doCopy: () -> Unit = {
+        if (canCopy) {
+            justCopied = true
+            onTap()
+        }
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = !clip.isFile && !clip.fullText.isNullOrEmpty(), onClick = onTap)
-            .padding(horizontal = 16.dp, vertical = 13.dp),
+            .clickable(enabled = canCopy, onClick = doCopy)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        // Left: 色块（Mac / 手机）
+        Surface(
+            shape = RoundedCornerShape(7.dp),
+            color = if (fromMac) palette.accent.copy(alpha = 0.14f) else palette.green.copy(alpha = 0.14f)
+        ) {
+            Text(
+                text = clip.sourceTag,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (fromMac) palette.accent else palette.green,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+
+        // Center: 剪贴板文本（最多 2 行自然阅读）
         Text(
             text = clip.preview,
             fontSize = 14.sp,
+            lineHeight = 19.sp,
             color = palette.inkPrimary,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
-        Spacer(Modifier.width(8.dp))
-        Surface(
-            shape = RoundedCornerShape(7.dp),
-            color = if (fromMac) palette.accent.copy(alpha = 0.12f) else palette.cardSubtle
+        Spacer(Modifier.width(10.dp))
+
+        // Right: 上方复制图标 + 下方小字时间
+        Column(
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
+            if (canCopy) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(
+                            if (justCopied) palette.green.copy(alpha = 0.15f)
+                            else palette.cardSubtle.copy(alpha = 0.7f)
+                        )
+                        .clickable(onClick = doCopy),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (justCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                        contentDescription = "复制",
+                        tint = if (justCopied) palette.green else palette.inkSecondary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
             Text(
-                text = "【${clip.sourceTag}·${clip.time}】",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium,
-                color = if (fromMac) palette.accent else palette.inkSecondary,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                text = clip.time,
+                fontSize = 10.5.sp,
+                color = palette.inkSecondary
             )
         }
     }
@@ -1055,6 +1124,7 @@ private fun SettingsBottomSheet(
     var pauseScreenOff by remember { mutableStateOf(NXLinkPrefs.pauseWhenScreenOff(context)) }
     var skipSensitive by remember { mutableStateOf(NXLinkPrefs.skipSensitive(context)) }
     var feedback by remember { mutableStateOf<String?>(null) }
+    var showClearConfirm by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1150,12 +1220,7 @@ private fun SettingsBottomSheet(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Button(
-                    onClick = {
-                        NXLinkPrefs.clearMasterKey(context)
-                        if (NXLinkDaemonService.isRunning) NXLinkDaemonService.stop(context)
-                        code = ""
-                        feedback = "已清空配对码"
-                    },
+                    onClick = { showClearConfirm = true },
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp),
@@ -1194,6 +1259,33 @@ private fun SettingsBottomSheet(
 
             Spacer(Modifier.height(12.dp))
         }
+    }
+
+    if (showClearConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            title = { Text("确认清空配对码？", fontWeight = FontWeight.SemiBold) },
+            text = { Text("清空后将暂停同步，需要重新粘贴 Mac 配对码才能恢复连接。") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearConfirm = false
+                        NXLinkPrefs.clearMasterKey(context)
+                        if (NXLinkDaemonService.isRunning) NXLinkDaemonService.stop(context)
+                        code = ""
+                        feedback = "已清空配对码"
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF3B30))
+                ) {
+                    Text("确认清空", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) {
+                    Text("取消")
+                }
+            }
+        )
     }
 }
 

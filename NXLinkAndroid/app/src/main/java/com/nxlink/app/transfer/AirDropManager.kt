@@ -24,6 +24,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -100,6 +101,7 @@ class AirDropManager(
         val totalBytes: Long = offer.files.sumOf { it.sizeBytes }.coerceAtLeast(1L)
         var receivedBytes: Long = 0L
         var completedFiles: Int = 0
+        var lastProgressEmitMs: Long = 0L
         val fileOutputs = HashMap<Int, BufferedOutputStream>()
         val fileWritten = HashMap<Int, Long>()
         val fileTemps = HashMap<Int, File>()
@@ -107,6 +109,16 @@ class AirDropManager(
 
     private val pendingOutbound = ConcurrentHashMap<String, PendingOutbound>()
     private val inboundSessions = ConcurrentHashMap<String, InboundSession>()
+    private val inboundChunkQueue = Channel<StreamChunkSlice>(Channel.UNLIMITED)
+
+    init {
+        scope.launch {
+            for (slice in inboundChunkQueue) {
+                runCatching { handleInboundChunk(slice) }
+                    .onFailure { Log.w(TAG, "handleInboundChunk error: ${it.message}") }
+            }
+        }
+    }
 
     fun sendUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
@@ -404,6 +416,7 @@ class AirDropManager(
     private suspend fun raceTcpConnect(ips: List<String>, port: Int): Socket? = withContext(Dispatchers.IO) {
         if (ips.isEmpty()) return@withContext null
         val winner = CompletableDeferred<Socket?>()
+        val remaining = java.util.concurrent.atomic.AtomicInteger(ips.size)
         val jobs = ips.map { ip ->
             async {
                 val sock = runCatching {
@@ -416,13 +429,14 @@ class AirDropManager(
                 }.getOrNull()
                 if (sock != null) {
                     if (!winner.complete(sock)) runCatching { sock.close() }
+                } else if (remaining.decrementAndGet() == 0) {
+                    winner.complete(null)
                 }
             }
         }
         val result = withTimeoutOrNull(TCP_CONNECT_TIMEOUT_MS.toLong() + 150L) {
-            jobs.forEach { it.join() }
-            if (winner.isCompleted) winner.await() else null
-        } ?: if (winner.isCompleted) winner.await() else null
+            winner.await()
+        }
         jobs.forEach { it.cancel() }
         result
     }
@@ -456,7 +470,7 @@ class AirDropManager(
     }
 
     fun onStreamChunk(slice: StreamChunkSlice) {
-        scope.launch { handleInboundChunk(slice) }
+        inboundChunkQueue.trySend(slice)
     }
 
     private suspend fun handleInboundChunk(slice: StreamChunkSlice) {
@@ -479,20 +493,24 @@ class AirDropManager(
             w
         }
 
-        val elapsedSec = ((SystemClock.elapsedRealtime() - session.startedAtMs).coerceAtLeast(100L)) / 1000.0
+        val nowMs = SystemClock.elapsedRealtime()
+        val elapsedSec = ((nowMs - session.startedAtMs).coerceAtLeast(100L)) / 1000.0
         val speed = formatSpeed(session.receivedBytes / elapsedSec)
         val progress = (session.receivedBytes.toFloat() / session.totalBytes).coerceIn(0.02f, 0.99f)
-        onProgress(
-            TransferProgress(
-                transferId = session.offer.transferId,
-                title = desc.fileName,
-                direction = "来自 Mac",
-                transport = session.transport,
-                progress = progress,
-                speedLabel = speed,
-                batchLabel = if (session.offer.files.size > 1) "${session.completedFiles}/${session.offer.files.size}" else ""
+        if (nowMs - session.lastProgressEmitMs >= 120L || written >= desc.sizeBytes) {
+            session.lastProgressEmitMs = nowMs
+            onProgress(
+                TransferProgress(
+                    transferId = session.offer.transferId,
+                    title = desc.fileName,
+                    direction = "来自 Mac",
+                    transport = session.transport,
+                    progress = progress,
+                    speedLabel = speed,
+                    batchLabel = if (session.offer.files.size > 1) "${session.completedFiles}/${session.offer.files.size}" else ""
+                )
             )
-        )
+        }
 
         if (written >= desc.sizeBytes) {
             synchronized(session) {

@@ -134,6 +134,7 @@ class NXLinkDaemonService : Service() {
         private const val AIRDROP_NOTIFY_BASE = 2000
         const val ACTION_STOP = "com.nxlink.app.action.STOP"
         const val ACTION_SEND_CLIP = "com.nxlink.app.action.SEND_CLIP"
+        const val ACTION_COPY_LATEST = "com.nxlink.app.action.COPY_LATEST"
         const val ACTION_SEND_URIS = "com.nxlink.app.action.SEND_URIS"
         const val EXTRA_CLIP_TEXT = "clip_text"
         const val EXTRA_URIS = "uris"
@@ -320,6 +321,13 @@ class NXLinkDaemonService : Service() {
                 if (!direct.isNullOrEmpty()) sendClipText(direct) else sendCurrentClipboard()
             }
 
+            ACTION_COPY_LATEST -> {
+                val latest = DaemonState.recent.value.firstOrNull { !it.isFile && !it.fullText.isNullOrEmpty() }?.fullText
+                if (!latest.isNullOrEmpty() && ::clipboard.isInitialized) {
+                    clipboard.applyRemoteText(latest)
+                }
+            }
+
             ACTION_SEND_URIS -> {
                 val uris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableArrayListExtra(EXTRA_URIS, Uri::class.java)
@@ -418,12 +426,30 @@ class NXLinkDaemonService : Service() {
         } else {
             lines.take(3).joinToString("\n") { "${it.preview}【${it.sourceTag}·${it.time}】" }
         }
+        val copyLatestIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, NXLinkDaemonService::class.java).apply { action = ACTION_COPY_LATEST },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val hasCopyable = lines.any { !it.isFile && !it.fullText.isNullOrEmpty() }
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("NXLink · $stateText")
             .setContentText(body.substringBefore("\n"))
             .setStyle(Notification.BigTextStyle().bigText(body))
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentIntent(openIntent)
+            .apply {
+                if (hasCopyable) {
+                    addAction(
+                        Notification.Action.Builder(
+                            null,
+                            "复制最新",
+                            copyLatestIntent
+                        ).build()
+                    )
+                }
+            }
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .build()
