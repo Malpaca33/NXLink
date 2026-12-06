@@ -50,6 +50,7 @@ object DaemonState {
     val lastDirection = MutableStateFlow<String?>(null)
     val recent = MutableStateFlow<List<RecentClip>>(emptyList())
     val receivedFiles = MutableStateFlow<List<ReceivedFileEntry>>(emptyList())
+    val sentFiles = MutableStateFlow<List<ReceivedFileEntry>>(emptyList())
     val logs = MutableStateFlow<List<String>>(emptyList())
     val backend = MutableStateFlow("未启动")
     val backgroundCapable = MutableStateFlow(false)
@@ -194,14 +195,17 @@ class NXLinkDaemonService : Service() {
             onInboundProgress = { p -> emitTransfer(DaemonState.inboundTransfer, p) },
             onFileReceived = { fileName, mimeType, sizeBytes, savedUri, isClipImage ->
                 val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-                DaemonState.receivedFiles.value = (listOf(ReceivedFileEntry(fileName, mimeType, sizeBytes, savedUri, time)) + DaemonState.receivedFiles.value).take(8)
+                DaemonState.receivedFiles.value = (listOf(ReceivedFileEntry(fileName, mimeType, sizeBytes, savedUri, time)) + DaemonState.receivedFiles.value).take(12)
                 val thumb = if (mimeType.startsWith("image/")) savedUri else null
                 recordClip("Mac", if (isClipImage) "图片 · $fileName" else "文件 · $fileName", isFile = true, thumbnailUri = thumb)
                 notifyDaemon(DaemonState.state.value.label)
                 notifyAirDropReceived(fileName, mimeType, savedUri, isClipImage)
             },
-            onFileSent = { title, count, thumbUri ->
-                recordClip("手机", if (count > 1) "批量隔空投送 · $title" else "隔空投送 · $title", isFile = true, thumbnailUri = thumbUri)
+            onFileSent = { title, mimeType, sizeBytes, firstUri, count ->
+                val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+                DaemonState.sentFiles.value = (listOf(ReceivedFileEntry(title, mimeType, sizeBytes, firstUri, time)) + DaemonState.sentFiles.value).take(12)
+                val thumb = if (mimeType.startsWith("image/")) firstUri else null
+                recordClip("手机", if (count > 1) "批量隔空投送 · $title" else "隔空投送 · $title", isFile = true, thumbnailUri = thumb)
                 notifyDaemon(DaemonState.state.value.label)
             }
         )
@@ -300,7 +304,7 @@ class NXLinkDaemonService : Service() {
     private fun recordClip(sourceTag: String, text: String, isFile: Boolean, thumbnailUri: Uri?) {
         val flat = text.replace("\r", " ").replace("\n", " ").replace(Regex("\\s+"), " ").trim()
         val entry = RecentClip(sourceTag, if (flat.length <= 36) flat else flat.take(36) + "…", if (isFile) null else text, SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date()), isFile, thumbnailUri)
-        DaemonState.recent.value = (listOf(entry) + DaemonState.recent.value).take(8)
+        DaemonState.recent.value = (listOf(entry) + DaemonState.recent.value).take(12)
         DaemonState.lastPreview.value = entry.preview
         DaemonState.lastDirection.value = sourceTag
         DaemonState.lastSync.value = entry.time

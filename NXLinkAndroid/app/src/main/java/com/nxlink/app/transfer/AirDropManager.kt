@@ -42,7 +42,7 @@ class AirDropManager(
     private val onOutboundProgress: (TransferProgress?) -> Unit,
     private val onInboundProgress: (TransferProgress?) -> Unit,
     private val onFileReceived: (String, String, Long, Uri?, Boolean) -> Unit,
-    private val onFileSent: (String, Int, Uri?) -> Unit
+    private val onFileSent: (String, String, Long, Uri?, Int) -> Unit
 ) {
     companion object {
         private const val TAG = "NXLinkAirDrop"
@@ -99,7 +99,7 @@ class AirDropManager(
         var receivedBytes: Long = 0L
         var completedFiles: Int = 0
         var lastProgressEmitMs: Long = 0L
-        val fileOutputs = HashMap<Int, BufferedOutputStream>()
+        val fileOutputs = HashMap<Int, RandomAccessFile>()
         val fileWritten = HashMap<Int, Long>()
         val fileTemps = HashMap<Int, File>()
         val seenChunks = HashSet<Long>()
@@ -131,13 +131,13 @@ class AirDropManager(
             val transferId = UUID.randomUUID().toString().lowercase()
             val stagingDir = File(context.cacheDir, "airdrop_out/$transferId").apply { mkdirs() }
             val stagedFiles = ArrayList<OutboundFile>()
-            var firstImageUri: Uri? = null
+            var firstUri: Uri? = null
 
             try {
                 onOutboundProgress(TransferProgress(transferId, "正在准备 ${uris.size} 个项目…", "正在发送", "准备中", 0.02f))
                 uris.forEachIndexed { idx, uri ->
                     val (name, mime) = queryMeta(uri)
-                    if (firstImageUri == null && mime.startsWith("image/") && uri.scheme == "content") firstImageUri = uri
+                    if (firstUri == null && uri.scheme == "content") firstUri = uri
                     val dest = File(stagingDir, "${idx}_$name")
                     val digest = MessageDigest.getInstance("SHA-256")
                     var size = 0L
@@ -217,7 +217,7 @@ class AirDropManager(
                 val avgSpeed = formatSpeed(totalBytes / elapsedSec)
                 Log.i(TAG, "发送完成 count=${stagedFiles.size} bytes=$totalBytes speed=$avgSpeed via=$finalLabel")
 
-                onFileSent(displayTitle, stagedFiles.size, firstImageUri)
+                onFileSent(displayTitle, stagedFiles[0].descriptor.mimeType, totalBytes, firstUri, stagedFiles.size)
                 onOutboundProgress(TransferProgress(transferId, displayTitle, "已发送", finalLabel, 1f, avgSpeed, batchTag(stagedFiles.size, stagedFiles.size), thumbPath, completed = true))
             } catch (e: Exception) {
                 Log.w(TAG, "sendUris failed: ${e.message}")
@@ -277,7 +277,7 @@ class AirDropManager(
 
         try {
             pending.files.forEachIndexed { idx, item ->
-                var chunkIndex = 0
+                var fileOffset = 0
                 BufferedInputStream(FileInputStream(item.localFile), 256 * 1024).use { input ->
                     while (true) {
                         if (activeSock == null && pending.upgradeReady && pending.upgradedSocket != null) {
@@ -294,13 +294,14 @@ class AirDropManager(
                         val r = input.read(buf)
                         if (r <= 0) break
                         val slice = if (r == buf.size) buf else buf.copyOf(r)
-                        val curChunk = chunkIndex++
+                        val curOffset = fileOffset
+                        fileOffset += r
 
                         var sentOverTcp = false
                         val out = tcpOut
                         if (out != null) {
                             val ok = runCatching {
-                                val plain = StreamChunkCodec.encode(pending.transferId, item.descriptor.fileIndex, curChunk, slice)
+                                val plain = StreamChunkCodec.encode(pending.transferId, item.descriptor.fileIndex, curOffset, slice)
                                 out.write(CryptoEngine.sealFrame(FrameType.STREAM_CHUNK, plain, key))
                             }.isSuccess
                             if (ok) {
@@ -316,16 +317,15 @@ class AirDropManager(
 
                         if (!sentOverTcp) {
                             if (slice.size <= BLE_CHUNK_BYTES) {
-                                if (!client.sendStreamChunk(pending.transferId, item.descriptor.fileIndex, curChunk, slice)) {
+                                if (!client.sendStreamChunk(pending.transferId, item.descriptor.fileIndex, curOffset, slice)) {
                                     throw IllegalStateException("蓝牙链路中断")
                                 }
                             } else {
                                 var off = 0
-                                var sub = 0
                                 while (off < slice.size) {
                                     val len = minOf(BLE_CHUNK_BYTES, slice.size - off)
                                     val part = slice.copyOfRange(off, off + len)
-                                    if (!client.sendStreamChunk(pending.transferId, item.descriptor.fileIndex, curChunk * 10 + sub++, part)) {
+                                    if (!client.sendStreamChunk(pending.transferId, item.descriptor.fileIndex, curOffset + off, part)) {
                                         throw IllegalStateException("蓝牙链路中断")
                                     }
                                     off += len
@@ -486,20 +486,20 @@ class AirDropManager(
         val desc = session.offer.files.firstOrNull { it.fileIndex == slice.fileIndex } ?: return
         val chunkKey = (slice.fileIndex.toLong() shl 32) or (slice.chunkIndex.toLong() and 0xFFFFFFFFL)
 
-        val (out, written) = synchronized(session) {
+        val written = synchronized(session) {
             if (!session.seenChunks.add(chunkKey)) return
-            val stream = session.fileOutputs.getOrPut(slice.fileIndex) {
+            val raf = session.fileOutputs.getOrPut(slice.fileIndex) {
                 val tmp = File(session.tempDir, "${slice.fileIndex}_${desc.fileName}")
                 session.fileTemps[slice.fileIndex] = tmp
-                BufferedOutputStream(FileOutputStream(tmp), 128 * 1024)
+                RandomAccessFile(tmp, "rw").apply { setLength(desc.sizeBytes) }
             }
-            stream.write(slice.bytes)
+            raf.seek(slice.chunkIndex.toLong() and 0xFFFFFFFFL)
+            raf.write(slice.bytes)
             val w = (session.fileWritten[slice.fileIndex] ?: 0L) + slice.bytes.size
             session.fileWritten[slice.fileIndex] = w
             session.receivedBytes += slice.bytes.size
-            stream to w
+            w
         }
-        if (written >= desc.sizeBytes) runCatching { out.flush() }
 
         val nowMs = SystemClock.elapsedRealtime()
         val elapsedSec = ((nowMs - session.startedAtMs).coerceAtLeast(50L)) / 1000.0
@@ -512,7 +512,7 @@ class AirDropManager(
 
         if (written >= desc.sizeBytes) {
             synchronized(session) {
-                session.fileOutputs.remove(slice.fileIndex)?.use { it.flush() }
+                session.fileOutputs.remove(slice.fileIndex)?.use { it.fd.sync() }
                 session.completedFiles += 1
             }
             val tmpFile = session.fileTemps[slice.fileIndex] ?: return

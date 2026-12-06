@@ -120,33 +120,43 @@ class ChannelAndPairingMatrixTest {
     }
 
     @Test
-    fun midTransferHotUpgradeAndDedupPreservesSha256() {
+    fun midTransferHotUpgradeOutOfOrderArrivalPreservesSha256() {
         val payload = CryptoEngine.randomBytes(256 * 1024)
         val expectedSha = CryptoEngine.sha256Hex(payload)
         val transferId = UUID.randomUUID().toString()
         val sessionKey = CryptoEngine.randomBytes(32)
 
-        val chunks = ArrayList<StreamChunkSlice>()
+        val bleChunks = ArrayList<StreamChunkSlice>()
+        val tcpChunks = ArrayList<StreamChunkSlice>()
         var off = 0
-        var idx = 0
         while (off < payload.size) {
-            val size = if (off < 128 * 1024) 32_768 else 65_536
+            val isBle = off < 128 * 1024
+            val size = if (isBle) 32_768 else 65_536
             val end = minOf(payload.size, off + size)
             val slice = payload.copyOfRange(off, end)
-            val frame = CryptoEngine.sealFrame(FrameType.STREAM_CHUNK, StreamChunkCodec.encode(transferId, 0, idx, slice), sessionKey)
-            val decoded = FrameDecoder().append(frame).single()
-            chunks.add(StreamChunkCodec.decode(CryptoEngine.open(decoded.payload, sessionKey)))
-            if (idx == 3) chunks.add(StreamChunkCodec.decode(CryptoEngine.open(decoded.payload, sessionKey)))
-            idx += 1
+            val frame = CryptoEngine.sealFrame(FrameType.STREAM_CHUNK, StreamChunkCodec.encode(transferId, 0, off, slice), sessionKey)
+            val decoded = StreamChunkCodec.decode(CryptoEngine.open(FrameDecoder().append(frame).single().payload, sessionKey))
+            if (isBle) bleChunks.add(decoded) else tcpChunks.add(decoded)
             off = end
         }
 
-        val seen = HashSet<Long>()
-        val reassembled = ByteArrayOutputStream()
-        for (c in chunks) {
-            val key = (c.fileIndex.toLong() shl 32) or (c.chunkIndex.toLong() and 0xFFFFFFFFL)
-            if (seen.add(key)) reassembled.write(c.bytes)
+        val arrivalOrder = tcpChunks + bleChunks.reversed() + listOf(bleChunks[1])
+        val tmp = java.io.File.createTempFile("nxlink_ooo_", ".bin")
+        try {
+            val seen = HashSet<Long>()
+            java.io.RandomAccessFile(tmp, "rw").use { raf ->
+                raf.setLength(payload.size.toLong())
+                for (c in arrivalOrder) {
+                    val key = (c.fileIndex.toLong() shl 32) or (c.chunkIndex.toLong() and 0xFFFFFFFFL)
+                    if (seen.add(key)) {
+                        raf.seek(c.chunkIndex.toLong() and 0xFFFFFFFFL)
+                        raf.write(c.bytes)
+                    }
+                }
+            }
+            assertEquals(expectedSha, CryptoEngine.sha256Hex(tmp.readBytes()))
+        } finally {
+            tmp.delete()
         }
-        assertEquals(expectedSha, CryptoEngine.sha256Hex(reassembled.toByteArray()))
     }
 }

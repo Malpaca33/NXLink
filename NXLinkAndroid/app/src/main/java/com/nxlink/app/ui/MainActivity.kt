@@ -218,6 +218,7 @@ private fun HomeScreen(p: ApplePalette) {
     val peerName by DaemonState.peerName.collectAsState()
     val recent by DaemonState.recent.collectAsState()
     val receivedFiles by DaemonState.receivedFiles.collectAsState()
+    val sentFiles by DaemonState.sentFiles.collectAsState()
     val bgCapable by DaemonState.backgroundCapable.collectAsState()
     val outboundTransfer by DaemonState.outboundTransfer.collectAsState()
     val inboundTransfer by DaemonState.inboundTransfer.collectAsState()
@@ -229,6 +230,9 @@ private fun HomeScreen(p: ApplePalette) {
     var showSettings by remember { mutableStateOf(false) }
     var toast by remember { mutableStateOf<String?>(null) }
     var armedPushClip by remember { mutableStateOf(false) }
+    var expandReceived by remember { mutableStateOf(false) }
+    var expandSent by remember { mutableStateOf(false) }
+    var expandRecent by remember { mutableStateOf(false) }
 
     val permissions = remember {
         arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.POST_NOTIFICATIONS)
@@ -354,10 +358,16 @@ private fun HomeScreen(p: ApplePalette) {
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val modeTint = if (bgCapable || shizukuAuthed) p.green else p.amber
-                        StatusPill(Icons.Rounded.Bolt, if (bgCapable || shizukuAuthed) "后台全局同步" else "仅前台模式", modeTint,
-                            onClick = if (!shizukuAuthed && shizukuRunning) { { ShizukuBridge.requestPermission() } } else null)
-                        StatusPill(Icons.Rounded.Lock, "X25519 加密", p.accent)
+                        val bgReady = bgCapable || shizukuAuthed
+                        val modeTint = if (bgReady) p.green else p.amber
+                        StatusPill(Icons.Rounded.Bolt, if (bgReady) "后台自动同步" else "后台未授权", modeTint,
+                            onClick = if (!bgReady) {
+                                {
+                                    if (shizukuRunning) ShizukuBridge.requestPermission()
+                                    else toast = "仅前台模式：切到其他应用时需开启 Shizuku 才能自动同步剪贴板"
+                                }
+                            } else null)
+                        StatusPill(Icons.Rounded.Lock, "端到端加密", p.accent)
                     }
 
                     val primaryBtnColor by animateColorAsState(if (isRunning) p.cardSubtle else p.accent, tween(240), label = "btnBg")
@@ -433,19 +443,25 @@ private fun HomeScreen(p: ApplePalette) {
                     }
                     if (needShizuku && needBattery) HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = p.divider)
                     if (needBattery) {
-                        ChecklistRow(Icons.Rounded.BatteryChargingFull, "加入电池白名单", "在应用信息 → 电池中设为不受限制", "去设置", p) {
-                            val i = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                data = Uri.fromParts("package", context.packageName, null)
+                        ChecklistRow(Icons.Rounded.BatteryChargingFull, "加入电池白名单", "选择 NXLink 设为不受限制，防止锁屏断连", "去设置", p) {
+                            runCatching {
+                                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            }.onFailure {
+                                runCatching {
+                                    context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                        data = Uri.fromParts("package", context.packageName, null)
+                                    })
+                                }
                             }
-                            runCatching { context.startActivity(i) }
                         }
                     }
                 }
             }
 
             if (receivedFiles.isNotEmpty()) {
+                val shown = if (expandReceived) receivedFiles else receivedFiles.take(3)
                 SectionList("已收文件", p) {
-                    receivedFiles.take(5).forEachIndexed { idx, file ->
+                    shown.forEachIndexed { idx, file ->
                         ReceivedFileRow(file, p) {
                             val uri = file.savedUri ?: return@ReceivedFileRow
                             val i = Intent(Intent.ACTION_VIEW).apply {
@@ -454,21 +470,51 @@ private fun HomeScreen(p: ApplePalette) {
                             }
                             runCatching { context.startActivity(i) }.onFailure { toast = "已保存在相册 / 下载目录" }
                         }
-                        if (idx < receivedFiles.take(5).lastIndex) HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = p.divider)
+                        if (idx < shown.lastIndex) HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = p.divider)
+                    }
+                    if (receivedFiles.size > 3) {
+                        HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = p.divider)
+                        FoldToggleRow(expandReceived, receivedFiles.size - 3, p) { expandReceived = !expandReceived }
+                    }
+                }
+            }
+
+            if (sentFiles.isNotEmpty()) {
+                val shown = if (expandSent) sentFiles else sentFiles.take(3)
+                SectionList("已发文件", p) {
+                    shown.forEachIndexed { idx, file ->
+                        ReceivedFileRow(file, p) {
+                            val uri = file.savedUri ?: return@ReceivedFileRow
+                            val i = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(uri, file.mimeType)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            runCatching { context.startActivity(i) }.onFailure { toast = "已发送至 Mac 下载/NXLink" }
+                        }
+                        if (idx < shown.lastIndex) HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = p.divider)
+                    }
+                    if (sentFiles.size > 3) {
+                        HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = p.divider)
+                        FoldToggleRow(expandSent, sentFiles.size - 3, p) { expandSent = !expandSent }
                     }
                 }
             }
 
             if (recent.isNotEmpty()) {
+                val shown = if (expandRecent) recent else recent.take(3)
                 SectionList("最近同步", p) {
-                    recent.take(6).forEachIndexed { idx, clip ->
+                    shown.forEachIndexed { idx, clip ->
                         RecentClipRow(clip, p) {
                             val copyText = clip.fullText ?: return@RecentClipRow
                             context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("NXLink", copyText))
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             toast = "已复制到剪贴板"
                         }
-                        if (idx < recent.take(6).lastIndex) HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = p.divider)
+                        if (idx < shown.lastIndex) HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = p.divider)
+                    }
+                    if (recent.size > 3) {
+                        HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = p.divider)
+                        FoldToggleRow(expandRecent, recent.size - 3, p) { expandRecent = !expandRecent }
                     }
                 }
             }
@@ -498,6 +544,18 @@ private fun HomeScreen(p: ApplePalette) {
             scope.launch { delay(350); NXLinkDaemonService.start(context) }
             toast = "已保存至系统密钥库，正在重连"
         }
+    }
+}
+
+@Composable
+private fun FoldToggleRow(expanded: Boolean, hiddenCount: Int, p: ApplePalette, onToggle: () -> Unit) {
+    Box(modifier = Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(vertical = 11.dp), contentAlignment = Alignment.Center) {
+        Text(
+            if (expanded) "收起" else "展开其余 $hiddenCount 项",
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = p.accent
+        )
     }
 }
 
@@ -680,18 +738,20 @@ private fun RecentClipRow(clip: RecentClip, p: ApplePalette, onCopy: () -> Unit)
 
     Row(modifier = Modifier.fillMaxWidth().animateContentSize().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.Top) {
         Row(modifier = Modifier.weight(1f).clickable { expanded = !expanded }, verticalAlignment = Alignment.Top) {
+            Surface(
+                shape = RoundedCornerShape(7.dp),
+                color = if (fromMac) p.accent.copy(alpha = 0.14f) else p.green.copy(alpha = 0.14f),
+                modifier = Modifier.width(44.dp).padding(top = 1.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 4.dp)) {
+                    Text(clip.sourceTag, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = if (fromMac) p.accent else p.green)
+                }
+            }
+            Spacer(Modifier.width(10.dp))
             if (thumbBitmap != null) {
                 Image(bitmap = thumbBitmap, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.size(36.dp).clip(RoundedCornerShape(8.dp)))
                 Spacer(Modifier.width(10.dp))
             }
-            Surface(
-                shape = RoundedCornerShape(7.dp),
-                color = if (fromMac) p.accent.copy(alpha = 0.14f) else p.green.copy(alpha = 0.14f),
-                modifier = Modifier.padding(top = 1.dp)
-            ) {
-                Text(clip.sourceTag, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = if (fromMac) p.accent else p.green, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
-            }
-            Spacer(Modifier.width(10.dp))
             Text(
                 text = if (expanded && !clip.fullText.isNullOrEmpty()) clip.fullText else clip.preview,
                 fontSize = 14.sp,
