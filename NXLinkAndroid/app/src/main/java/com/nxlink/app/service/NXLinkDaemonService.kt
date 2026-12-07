@@ -9,6 +9,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
+import android.widget.RemoteViews
+import com.nxlink.app.R
 import com.nxlink.app.ble.BleProximityClient
 import com.nxlink.app.clipboard.ClipboardProvider
 import com.nxlink.app.clipboard.ShizukuBridge
@@ -128,13 +130,14 @@ class NXLinkDaemonService : Service() {
         private const val CHANNEL_ID = "nxlink_daemon"
         private const val AIRDROP_CHANNEL_ID = "nxlink_airdrop"
         private const val NOTIFICATION_ID = 1001
-        private const val AIRDROP_NOTIFY_BASE = 2000
+        private const val AIRDROP_NOTIFY_ID = 2001
         const val ACTION_STOP = "com.nxlink.app.action.STOP"
         const val ACTION_RELOAD_CONFIG = "com.nxlink.app.action.RELOAD_CONFIG"
         const val ACTION_SEND_CLIP = "com.nxlink.app.action.SEND_CLIP"
         const val ACTION_COPY_LATEST = "com.nxlink.app.action.COPY_LATEST"
         const val ACTION_SEND_URIS = "com.nxlink.app.action.SEND_URIS"
         const val ACTION_CANCEL_TRANSFER = "com.nxlink.app.action.CANCEL_TRANSFER"
+        const val ACTION_CLEAR_AIRDROP_NOTIFS = "com.nxlink.app.action.CLEAR_AIRDROP_NOTIFS"
         const val EXTRA_CLIP_TEXT = "clip_text"
         const val EXTRA_URIS = "uris"
         const val EXTRA_TRANSFER_ID = "transfer_id"
@@ -194,7 +197,7 @@ class NXLinkDaemonService : Service() {
     private lateinit var airDrop: AirDropManager
     private var started = false
     private var lastLocalCopyAtMs = 0L
-    private var airdropNotifySeq = 1
+    private val pendingAirDropNotifs = mutableListOf<Triple<String, String, Boolean>>()
 
     private val listener = object : BleProximityClient.Listener {
         override fun onStateChanged(state: BleProximityClient.LinkState) { DaemonState.state.value = state; notifyDaemon(state.label) }
@@ -318,6 +321,9 @@ class NXLinkDaemonService : Service() {
                 val tid = intent.getStringExtra(EXTRA_TRANSFER_ID)
                 if (!tid.isNullOrEmpty() && ::airDrop.isInitialized) airDrop.cancelTransfer(tid)
             }
+            ACTION_CLEAR_AIRDROP_NOTIFS -> {
+                synchronized(pendingAirDropNotifs) { pendingAirDropNotifs.clear() }
+            }
             ACTION_RELOAD_CONFIG -> {
                 val masterKey = NXLinkPrefs.masterKeyBytes(this)
                 if (masterKey == null) {
@@ -355,35 +361,67 @@ class NXLinkDaemonService : Service() {
         val openIntent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val lines = DaemonState.recent.value
         val latest = lines.firstOrNull()
+        val title = "NXLink · $stateText"
         val body = if (latest == null) "${if (DaemonState.backgroundCapable.value) "后台全局" else "前台模式"} · 剪贴板与隔空投送就绪"
-        else "${latest.sourceTag}${latest.time} ${latest.preview}"
+        else "${latest.sourceTag}${latest.time}> ${latest.preview}"
         val copyIntent = PendingIntent.getService(this, 1, Intent(this, NXLinkDaemonService::class.java).apply { action = ACTION_COPY_LATEST }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val pushIntent = PendingIntent.getActivity(this, 2, Intent(this, PushClipboardActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val views = RemoteViews(packageName, R.layout.notification_daemon).apply {
+            setTextViewText(R.id.notif_title, title)
+            setTextViewText(R.id.notif_body, body)
+            setOnClickPendingIntent(R.id.btn_copy, copyIntent)
+            setOnClickPendingIntent(R.id.btn_sync, pushIntent)
+        }
         return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("NXLink · $stateText")
+            .setContentTitle(title)
             .setContentText(body)
-            .setStyle(Notification.BigTextStyle().bigText(body))
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentIntent(openIntent)
-            .apply {
-                addAction(Notification.Action.Builder(null, "推送剪贴板", pushIntent).build())
-                if (lines.any { !it.isFile && !it.fullText.isNullOrEmpty() }) addAction(Notification.Action.Builder(null, "复制最新", copyIntent).build())
-            }
+            .setStyle(Notification.DecoratedCustomViewStyle())
+            .setCustomContentView(views)
+            .setCustomBigContentView(views)
             .setOngoing(true).setOnlyAlertOnce(true).build()
     }
 
     private fun notifyAirDropReceived(fileName: String, mimeType: String, savedUri: Uri?, isClipImage: Boolean) {
+        val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        val snapshot = synchronized(pendingAirDropNotifs) {
+            pendingAirDropNotifs.add(0, Triple(time, fileName, isClipImage))
+            if (pendingAirDropNotifs.size > 20) pendingAirDropNotifs.removeAt(pendingAirDropNotifs.lastIndex)
+            pendingAirDropNotifs.toList()
+        }
         val pi = savedUri?.let {
-            PendingIntent.getActivity(this, airdropNotifySeq, Intent(Intent.ACTION_VIEW).apply {
+            PendingIntent.getActivity(this, AIRDROP_NOTIFY_ID, Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(it, mimeType); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         }
-        val sub = if (mimeType.startsWith("image/") || mimeType.startsWith("video/")) "$fileName · 已存入相册 DCIM/NXLink" else "$fileName · 已存入下载/NXLink"
-        val notif = Notification.Builder(this, AIRDROP_CHANNEL_ID)
-            .setContentTitle(if (isClipImage) "已收到 Mac 剪贴板图片" else "隔空投送已接收")
-            .setContentText(sub).setSmallIcon(android.R.drawable.stat_sys_download_done).setAutoCancel(true)
-            .apply { if (pi != null) setContentIntent(pi) }.build()
-        runCatching { notificationManager.notify(AIRDROP_NOTIFY_BASE + (airdropNotifySeq++ % 20), notif) }
+        val deletePi = PendingIntent.getService(
+            this,
+            AIRDROP_NOTIFY_ID + 1,
+            Intent(this, NXLinkDaemonService::class.java).apply { action = ACTION_CLEAR_AIRDROP_NOTIFS },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val count = snapshot.size
+        val builder = Notification.Builder(this, AIRDROP_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setAutoCancel(true)
+            .setDeleteIntent(deletePi)
+            .setOnlyAlertOnce(count > 1)
+            .apply { if (pi != null) setContentIntent(pi) }
+
+        if (count == 1) {
+            val sub = if (mimeType.startsWith("image/") || mimeType.startsWith("video/")) "$fileName · 已存入相册 DCIM/NXLink" else "$fileName · 已存入下载/NXLink"
+            builder.setContentTitle(if (isClipImage) "已收到 Mac 剪贴板图片" else "隔空投送已接收")
+                .setContentText(sub)
+        } else {
+            val inbox = Notification.InboxStyle().setSummaryText("共 $count 项")
+            snapshot.take(6).forEach { (t, name, _) -> inbox.addLine("Mac$t> $name") }
+            builder.setContentTitle("已收到 $count 项文件")
+                .setContentText("Mac$time> $fileName")
+                .setNumber(count)
+                .setStyle(inbox)
+        }
+        runCatching { notificationManager.notify(AIRDROP_NOTIFY_ID, builder.build()) }
     }
 
     private fun recordClip(sourceTag: String, text: String, isFile: Boolean, thumbnailUri: Uri?) {

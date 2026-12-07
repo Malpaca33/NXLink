@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="notif_title">#FFF2F2F7</color>
+    <color name="notif_body">#FF98989D</color>
+    <color name="notif_btn_sec_bg">#26FFFFFF</color>
+    <color name="notif_btn_sec_text">#FFF2F2F7</color>
+    <color name="notif_btn_pri_bg">#330A84FF</color>
+    <color name="notif_btn_pri_text">#FF5AC8FA</color>
+</resources>

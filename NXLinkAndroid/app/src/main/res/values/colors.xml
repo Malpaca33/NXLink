@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_launcher_background">#FF01114D</color>
+    <color name="notif_title">#FF1C1C1E</color>
+    <color name="notif_body">#FF6E6E73</color>
+    <color name="notif_btn_sec_bg">#14000000</color>
+    <color name="notif_btn_sec_text">#FF1C1C1E</color>
+    <color name="notif_btn_pri_bg">#1F007AFF</color>
+    <color name="notif_btn_pri_text">#FF007AFF</color>
 </resources>
