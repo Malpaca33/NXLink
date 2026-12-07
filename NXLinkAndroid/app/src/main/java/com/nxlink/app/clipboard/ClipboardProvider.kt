@@ -30,6 +30,7 @@ interface ClipboardProvider {
     fun stop()
     fun applyRemoteText(text: String)
     fun readCurrentText(): String?
+    fun syncForegroundNow()
 }
 
 class SmartClipboardProvider(
@@ -46,6 +47,7 @@ class SmartClipboardProvider(
         private const val TX_GET_PRIMARY_CLIP = 4
         private const val POLL_ACTIVE_MS = 350L
         private const val POLL_SCREEN_OFF_MS = 1500L
+        private const val POLL_SHIZUKU_CHECK_MS = 3000L
     }
 
     private val clipboardManager: ClipboardManager =
@@ -66,6 +68,16 @@ class SmartClipboardProvider(
     private var lastSentSha: String? = null
     private var lastObservedSha: String? = null
     private var pollJob: Job? = null
+    @Volatile private var onLocalTextCallback: ((String) -> Unit)? = null
+
+    private val clipChangedListener = ClipboardManager.OnPrimaryClipChangedListener {
+        if (!running || shizukuActive) return@OnPrimaryClipChangedListener
+        val cb = onLocalTextCallback ?: return@OnPrimaryClipChangedListener
+        scope.launch {
+            runCatching { processClip(readViaForeground(), cb) }
+                .onFailure { Log.w(TAG, "clipChangedListener error", it) }
+        }
+    }
 
     override val backendLabel: String
         get() = if (shizukuActive) "后台全局同步" else "前台模式"
@@ -80,6 +92,11 @@ class SmartClipboardProvider(
         if (running) return
         running = true
         shizukuFailStreak = 0
+        onLocalTextCallback = onLocalText
+
+        mainHandler.post {
+            runCatching { clipboardManager.addPrimaryClipChangedListener(clipChangedListener) }
+        }
 
         val initialShizuku = ShizukuBridge.isAuthorized()
         shizukuActive = initialShizuku
@@ -105,19 +122,35 @@ class SmartClipboardProvider(
                     }
                 }
 
-                runCatching { pollOnce(onLocalText, onBackendChanged) }
-                    .onFailure { Log.w(TAG, "pollOnce error", it) }
-
-                delay(POLL_ACTIVE_MS)
+                if (shizukuActive) {
+                    runCatching { pollShizukuOnce(onLocalText, onBackendChanged) }
+                        .onFailure { Log.w(TAG, "pollShizukuOnce error", it) }
+                    delay(POLL_ACTIVE_MS)
+                } else {
+                    delay(POLL_SHIZUKU_CHECK_MS)
+                }
             }
         }
     }
 
     override fun stop() {
         running = false
+        onLocalTextCallback = null
         pollJob?.cancel()
         pollJob = null
         cachedBinder = null
+        mainHandler.post {
+            runCatching { clipboardManager.removePrimaryClipChangedListener(clipChangedListener) }
+        }
+    }
+
+    override fun syncForegroundNow() {
+        if (!running || shizukuActive) return
+        val cb = onLocalTextCallback ?: return
+        scope.launch {
+            runCatching { processClip(readViaForeground(), cb) }
+                .onFailure { Log.w(TAG, "syncForegroundNow error", it) }
+        }
     }
 
     override fun applyRemoteText(text: String) {
@@ -142,27 +175,25 @@ class SmartClipboardProvider(
         return clip.getItemAt(0).text?.toString()?.takeIf { it.isNotEmpty() }
     }
 
-    private fun pollOnce(
+    private fun pollShizukuOnce(
         onLocalText: (String) -> Unit,
         onBackendChanged: (String, Boolean) -> Unit
     ) {
-        val clip = if (shizukuActive) {
-            val shizukuClip = readViaShizuku()
-            if (shizukuClip != null) {
-                shizukuFailStreak = 0
-                shizukuClip
-            } else if (!ShizukuBridge.isAuthorized()) {
-                cachedBinder = null
-                shizukuActive = false
-                onBackendChanged(backendLabel, false)
-                readViaForeground()
-            } else {
-                readViaForeground()
-            }
-        } else {
-            readViaForeground()
-        } ?: return
+        val shizukuClip = readViaShizuku()
+        if (shizukuClip != null) {
+            shizukuFailStreak = 0
+            processClip(shizukuClip, onLocalText)
+            return
+        }
+        if (!ShizukuBridge.isAuthorized() || shizukuFailStreak >= 5) {
+            cachedBinder = null
+            shizukuActive = false
+            onBackendChanged(backendLabel, false)
+        }
+    }
 
+    private fun processClip(clip: ClipData?, onLocalText: (String) -> Unit) {
+        if (clip == null) return
         if (skipSensitive() && isClipSensitive(clip)) return
         if (clip.itemCount == 0) return
         val text = clip.getItemAt(0).text?.toString() ?: return

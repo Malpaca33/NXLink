@@ -158,6 +158,9 @@ class NXLinkDaemonService : Service() {
         fun sendCurrentClipboardNow(context: Context) {
             context.startForegroundService(Intent(context, NXLinkDaemonService::class.java).apply { action = ACTION_SEND_CLIP })
         }
+        fun syncForegroundClipboard() {
+            runningInstance?.syncForegroundClipboardInternal()
+        }
         fun sendUris(context: Context, uris: List<Uri>) {
             context.startForegroundService(Intent(context, NXLinkDaemonService::class.java).apply {
                 action = ACTION_SEND_URIS
@@ -269,6 +272,10 @@ class NXLinkDaemonService : Service() {
 
     internal fun cancelTransferInternal(transferId: String) {
         if (::airDrop.isInitialized) airDrop.cancelTransfer(transferId)
+    }
+
+    internal fun syncForegroundClipboardInternal() {
+        if (::clipboard.isInitialized) clipboard.syncForegroundNow()
     }
 
     private fun emitTransfer(flow: MutableStateFlow<TransferProgress?>, p: TransferProgress?) {

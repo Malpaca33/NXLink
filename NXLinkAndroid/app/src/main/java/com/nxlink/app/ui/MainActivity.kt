@@ -244,6 +244,13 @@ class MainActivity : ComponentActivity() {
         handlePairingIntent(intent)
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && NXLinkDaemonService.isRunning) {
+            NXLinkDaemonService.syncForegroundClipboard()
+        }
+    }
+
     private fun handlePairingIntent(intent: Intent?) {
         val raw = intent?.dataString ?: return
         val key = CryptoEngine.extractPairingKey(raw) ?: return
