@@ -67,6 +67,7 @@ object NXLinkPrefs {
     private const val KEY_DEVICE_ID = "device_id"
     private const val KEY_PAUSE_SCREEN_OFF = "pause_screen_off"
     private const val KEY_SKIP_SENSITIVE = "skip_sensitive"
+    private const val KEY_SYNC_MAC_CLIP_IMAGES = "sync_mac_clip_images"
 
     fun prefs(context: Context): SharedPreferences = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
     fun masterKeyB64(context: Context): String? = SecureKeyStore.loadMasterKeyBase64(prefs(context))
@@ -77,6 +78,8 @@ object NXLinkPrefs {
     fun setPauseWhenScreenOff(context: Context, value: Boolean) { prefs(context).edit().putBoolean(KEY_PAUSE_SCREEN_OFF, value).apply() }
     fun skipSensitive(context: Context): Boolean = prefs(context).getBoolean(KEY_SKIP_SENSITIVE, true)
     fun setSkipSensitive(context: Context, value: Boolean) { prefs(context).edit().putBoolean(KEY_SKIP_SENSITIVE, value).apply() }
+    fun syncMacClipImages(context: Context): Boolean = prefs(context).getBoolean(KEY_SYNC_MAC_CLIP_IMAGES, true)
+    fun setSyncMacClipImages(context: Context, value: Boolean) { prefs(context).edit().putBoolean(KEY_SYNC_MAC_CLIP_IMAGES, value).apply() }
 
     fun deviceId(context: Context): String {
         val p = prefs(context)
@@ -226,6 +229,7 @@ class NXLinkDaemonService : Service() {
         airDrop = AirDropManager(
             context = this,
             clientProvider = { if (::client.isInitialized) client else null },
+            syncMacClipImagesProvider = { NXLinkPrefs.syncMacClipImages(this) },
             onOutboundProgress = { p -> emitTransfer(DaemonState.outboundTransfer, p) },
             onInboundProgress = { p -> emitTransfer(DaemonState.inboundTransfer, p) },
             onFileReceived = { fileName, mimeType, sizeBytes, savedUri, isClipImage ->
@@ -350,13 +354,14 @@ class NXLinkDaemonService : Service() {
     private fun buildDaemonNotification(stateText: String): Notification {
         val openIntent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val lines = DaemonState.recent.value
-        val body = if (lines.isEmpty()) "${if (DaemonState.backgroundCapable.value) "后台全局" else "前台模式"} · 剪贴板与隔空投送就绪"
-        else lines.take(3).joinToString("\n") { "${it.preview}【${it.sourceTag}·${it.time}】" }
+        val latest = lines.firstOrNull()
+        val body = if (latest == null) "${if (DaemonState.backgroundCapable.value) "后台全局" else "前台模式"} · 剪贴板与隔空投送就绪"
+        else "${latest.sourceTag}${latest.time} ${latest.preview}"
         val copyIntent = PendingIntent.getService(this, 1, Intent(this, NXLinkDaemonService::class.java).apply { action = ACTION_COPY_LATEST }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val pushIntent = PendingIntent.getActivity(this, 2, Intent(this, PushClipboardActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("NXLink · $stateText")
-            .setContentText(body.substringBefore("\n"))
+            .setContentText(body)
             .setStyle(Notification.BigTextStyle().bigText(body))
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentIntent(openIntent)

@@ -1011,6 +1011,7 @@ private fun SettingsBottomSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var pauseScreenOff by remember { mutableStateOf(NXLinkPrefs.pauseWhenScreenOff(context)) }
     var skipSensitive by remember { mutableStateOf(NXLinkPrefs.skipSensitive(context)) }
+    var syncMacClipImages by remember { mutableStateOf(NXLinkPrefs.syncMacClipImages(context)) }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = p.card, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)) {
         Column(
@@ -1029,6 +1030,10 @@ private fun SettingsBottomSheet(
             HorizontalDivider(color = p.divider)
             SettingSwitchRow("拦截密码管理器敏感条目", "普通密钥默认加密直传；仅拦截系统标记为敏感的密码", skipSensitive, p) {
                 skipSensitive = it; NXLinkPrefs.setSkipSensitive(context, it)
+            }
+            HorizontalDivider(color = p.divider)
+            SettingSwitchRow("Mac 剪贴板截图同步", "", syncMacClipImages, p) {
+                syncMacClipImages = it; NXLinkPrefs.setSyncMacClipImages(context, it)
             }
             HorizontalDivider(color = p.divider)
 
@@ -1098,12 +1103,14 @@ private fun SettingsBottomSheet(
 }
 
 @Composable
-private fun SettingSwitchRow(title: String, subtitle: String, checked: Boolean, p: ApplePalette, onCheckedChange: (Boolean) -> Unit) {
+private fun SettingSwitchRow(title: String, subtitle: String = "", checked: Boolean, p: ApplePalette, onCheckedChange: (Boolean) -> Unit) {
     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(modifier = Modifier.weight(1f)) {
             Text(title, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = p.inkPrimary)
-            Spacer(Modifier.height(2.dp))
-            Text(subtitle, fontSize = 12.sp, color = p.inkSecondary)
+            if (subtitle.isNotEmpty()) {
+                Spacer(Modifier.height(2.dp))
+                Text(subtitle, fontSize = 12.sp, color = p.inkSecondary)
+            }
         }
         Spacer(Modifier.width(12.dp))
         Switch(checked = checked, onCheckedChange = onCheckedChange, colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = p.green))

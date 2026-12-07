@@ -48,6 +48,7 @@ data class TransferProgress(
 class AirDropManager(
     private val context: Context,
     private val clientProvider: () -> BleProximityClient?,
+    private val syncMacClipImagesProvider: () -> Boolean = { true },
     private val onOutboundProgress: (TransferProgress?) -> Unit,
     private val onInboundProgress: (TransferProgress?) -> Unit,
     private val onFileReceived: (String, String, Long, Uri?, Boolean) -> Unit,
@@ -934,6 +935,10 @@ class AirDropManager(
         scope.launch {
             val client = clientProvider() ?: return@launch
             val key = client.activeSessionKey() ?: return@launch
+            if (offer.kind == "clipboard_image" && !syncMacClipImagesProvider()) {
+                client.sendTransferDecision(TransferDecisionMessage(offer.transferId, false, "skipped_clip_image"))
+                return@launch
+            }
             if (offer.files.isEmpty() || offer.files.any { it.sizeBytes < 0L || it.sizeBytes > NXLinkProtocol.MAX_SINGLE_FILE_BYTES }) {
                 client.sendTransferDecision(TransferDecisionMessage(offer.transferId, false, "单文件超过 4GB 协议上限"))
                 return@launch
