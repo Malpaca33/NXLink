@@ -59,3 +59,21 @@ src/build/Lainux.app/Contents/MacOS/Lainux --self-test
 - [开源生态调研报告 v2.0](00_文档/20261206_RES_开源调研报告_v2.0_Review.md)
 - [核心架构与安全白皮书 v2.0](00_文档/20261206_ARCH_核心架构与安全白皮书_v2.0_Review.md)
 - [安全模型说明](docs/SECURITY.md)
+
+---
+
+## Companion Ecosystem · 配套开源生态
+
+NXLink 与 **[1124](https://github.com/Malpaca33/1124)**（Apple Silicon Mac 原生蓝牙语音输入 + 14 键遥控器映射工具）共同组成**零云端、本地优先的 macOS 近场互联工具套件**：
+- **NXLink**：解决 Android / HarmonyOS ↔ macOS 的离线剪贴板互通、USB ADB SmartSocket（25–35 MB/s）与 BLE 5.0 2M PHY 隔空投送。
+- **[1124](https://github.com/Malpaca33/1124)**：解决 macOS 下低延迟 BLE ATVV 语音直采、本地 Metal GPU Qwen3-ASR 离线转写与 14 键硬件映射。
+
+---
+
+## Help Wanted · 社区共建与悬赏难题
+
+欢迎熟悉 **CoreBluetooth / Android BLE / L2CAP CoC / 跨端传输协议** 的开发者一起攻克以下核心问题：
+
+1. **BLE 离线兜底通道提速（重点难题）**：当前离线蓝牙通道基于 BLE 5.0 2M PHY + 16 KB 分片，在跨平台 GATT MTU 协商、连接间隔（Connection Interval）调度及无丢包流控上仍有较大吞吐优化空间，欢迎提出 L2CAP CoC（Connection-Oriented Channels）或双通道流水线优化方案。
+2. **隐藏边界测试用例征集**：欢迎补充弱网/AP 隔离切换、热插拔 USB 瞬断续传、超大单文件/万级小文件批传、各品牌 Android ROM 后台保活与剪贴板权限边界的自动化测试用例。
+3. 直接在 [Issues](https://github.com/Malpaca33/NXLink/issues) 认领或提交 PR！
