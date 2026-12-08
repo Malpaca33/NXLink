@@ -55,10 +55,11 @@ src/build/Lainux.app/Contents/MacOS/Lainux --self-test
 ## 配套文档
 
 - [项目地图](MAP.md)
-- [产品需求 PRD v2.0](00_文档/20261206_PRD_NXLink2.0_v2.0_Review.md)
-- [开源生态调研报告 v2.0](00_文档/20261206_RES_开源调研报告_v2.0_Review.md)
-- [核心架构与安全白皮书 v2.0](00_文档/20261206_ARCH_核心架构与安全白皮书_v2.0_Review.md)
+- [产品需求 PRD v3.0](docs/product/PRD.md)
+- [5 样本一手竞品调研](docs/ref/competitor-research-handwritten-5.md)
+- [核心架构决策 ADR-001](docs/decisions/proposed/ADR-001-sync-core-and-transport.md)
 - [安全模型说明](docs/SECURITY.md)
+- [历史架构白皮书 v2.0](00_文档/20261206_ARCH_核心架构与安全白皮书_v2.0_Review.md)
 
 ---
 
