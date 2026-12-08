@@ -362,7 +362,13 @@ class AirDropManager(
         val reconciled = synchronized(channelTruthLock) {
             peerChannelTruth = peerTruth
             val local = localChannelTruth
-            if (local != null) TransportNegotiation.reconcileChannelTruth(local, peerTruth) else peerTruth
+            val effectiveLocal = if (local?.reportedChannel == TransportNegotiation.CHANNEL_USB && peerTruth.reportedChannel != TransportNegotiation.CHANNEL_USB) {
+                localChannelTruth = null
+                null
+            } else {
+                local
+            }
+            if (effectiveLocal != null) TransportNegotiation.reconcileChannelTruth(effectiveLocal, peerTruth) else peerTruth
         }
         lastObservedApIsolation = reconciled.apIsolated
         onChannelChanged(reconciled.channel, reconciled.hint, reconciled.apIsolated)
@@ -1342,39 +1348,47 @@ class AirDropManager(
         var currentSock: BluetoothSocket? = null
         try {
             runCatching { if (adapter.isDiscovering) adapter.cancelDiscovery() }
-            withTimeoutOrNull(2_400L) {
-                val attempts = listOf(
-                    {
-                        val m = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
-                        m.invoke(device, channel) as BluetoothSocket
-                    },
-                    { device.createInsecureRfcommSocketToServiceRecord(NXLinkProtocol.RFCOMM_UUID) }
-                )
-                for (factory in attempts) {
-                    val sock = runCatching { factory() }.getOrNull() ?: continue
-                    currentSock = sock
-                    val verified = runCatching {
-                        sock.connect()
-                        val out = sock.outputStream
-                        out.write(probe)
-                        out.flush()
-                        val reply = ByteArray(TCP_PROBE_LEN)
-                        if (readExact(sock.inputStream, reply) == TCP_PROBE_LEN && CryptoEngine.constantTimeEquals(probe, reply)) {
-                            sock
-                        } else {
-                            runCatching { sock.close() }; null
-                        }
-                    }.getOrNull()
-                    if (verified != null) {
-                        currentSock = null
-                        Log.i(TAG, "经典蓝牙 RFCOMM 连接成功 addr=$macAddr ch=$channel transfer=$transferId")
-                        return@withTimeoutOrNull verified
-                    }
-                    runCatching { sock.close() }
-                    currentSock = null
+            val attempts = listOf(
+                { device.createInsecureRfcommSocketToServiceRecord(NXLinkProtocol.RFCOMM_UUID) },
+                {
+                    val m = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
+                    m.invoke(device, channel) as BluetoothSocket
                 }
-                null
+            )
+            for (factory in attempts) {
+                val sock = runCatching { factory() }.getOrNull() ?: continue
+                currentSock = sock
+                val watchdog = scope.launch(Dispatchers.IO) {
+                    delay(2_200L)
+                    runCatching { sock.close() }
+                }
+                val verified = try {
+                    sock.connect()
+                    val out = sock.outputStream
+                    out.write(probe)
+                    out.flush()
+                    val reply = ByteArray(TCP_PROBE_LEN)
+                    if (readExact(sock.inputStream, reply) == TCP_PROBE_LEN && CryptoEngine.constantTimeEquals(probe, reply)) {
+                        sock
+                    } else {
+                        runCatching { sock.close() }
+                        null
+                    }
+                } catch (_: Exception) {
+                    runCatching { sock.close() }
+                    null
+                } finally {
+                    watchdog.cancel()
+                }
+                if (verified != null) {
+                    currentSock = null
+                    Log.i(TAG, "经典蓝牙 RFCOMM 连接成功 addr=$macAddr ch=$channel transfer=$transferId")
+                    return@withContext verified
+                }
+                currentSock = null
             }
+            Log.w(TAG, "经典蓝牙 RFCOMM 建连未通过，快速降级 BLE transfer=$transferId")
+            null
         } finally {
             currentSock?.let { runCatching { it.close() } }
             currentSock = null
