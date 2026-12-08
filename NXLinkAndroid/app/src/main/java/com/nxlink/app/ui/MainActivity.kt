@@ -305,8 +305,6 @@ private fun HomeScreen(p: ApplePalette) {
     var shizukuAuthed by remember { mutableStateOf(false) }
     var notifListenerGranted by remember { mutableStateOf(NXNotificationListenerService.isPermissionGranted(context)) }
     var notifSyncEnabled by remember { mutableStateOf(NXLinkPrefs.notificationSyncEnabled(context)) }
-    var pairFingerprint by remember { mutableStateOf(NXLinkPrefs.pairFingerprint(context)) }
-    var showSafetyCode by remember { mutableStateOf(false) }
     var showPairing by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var toast by remember { mutableStateOf<String?>(null) }
@@ -378,7 +376,6 @@ private fun HomeScreen(p: ApplePalette) {
             notifListenerGranted = NXNotificationListenerService.isPermissionGranted(context)
             notifSyncEnabled = NXLinkPrefs.notificationSyncEnabled(context)
             hasCode = CryptoEngine.isMasterKeyValid(NXLinkPrefs.masterKeyB64(context) ?: "")
-            pairFingerprint = NXLinkPrefs.pairFingerprint(context)
             delay(1200)
         }
     }
@@ -509,29 +506,6 @@ private fun HomeScreen(p: ApplePalette) {
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = p.amber
-                                )
-                            }
-                        }
-                    }
-
-                    pairFingerprint?.let { fp ->
-                        Surface(
-                            onClick = { showSafetyCode = !showSafetyCode },
-                            shape = RoundedCornerShape(10.dp),
-                            color = p.cardSubtle.copy(alpha = 0.65f)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(Icons.Rounded.Lock, null, tint = if (state == LinkState.ACTIVE) p.green else p.inkSecondary, modifier = Modifier.size(13.dp))
-                                Text(
-                                    text = if (showSafetyCode) "核对码 ${fp.digits}" else "已加密",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    fontFamily = if (showSafetyCode) FontFamily.Monospace else FontFamily.Default,
-                                    color = if (showSafetyCode) p.inkPrimary else p.inkSecondary
                                 )
                             }
                         }
@@ -707,7 +681,6 @@ private fun HomeScreen(p: ApplePalette) {
             onDismiss = { showPairing = false },
             onSavedAndReconnect = {
                 hasCode = true
-                pairFingerprint = NXLinkPrefs.pairFingerprint(context)
                 showPairing = false
                 if (NXLinkDaemonService.isRunning) NXLinkDaemonService.reloadConfig(context)
                 else NXLinkDaemonService.start(context)
@@ -1000,86 +973,69 @@ private fun PairingBottomSheet(
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var code by remember { mutableStateOf(NXLinkPrefs.masterKeyB64(context) ?: "") }
+    val alreadyPaired = remember { CryptoEngine.isMasterKeyValid(NXLinkPrefs.masterKeyB64(context) ?: "") }
+    var code by remember { mutableStateOf("") }
     var feedback by remember { mutableStateOf<String?>(null) }
     var showClearConfirm by remember { mutableStateOf(false) }
-    var showKeyPlain by remember { mutableStateOf(false) }
-    val isPinInput = remember(code) {
-        val stripped = code.trim()
-        stripped.isNotEmpty() && stripped.length <= 10 && stripped.all { it.isDigit() || it == ' ' || it == '-' }
-    }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = p.card, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
                 .imePadding()
                 .navigationBarsPadding()
-                .padding(horizontal = 22.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = 20.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text("配对 Mac", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = p.inkPrimary)
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("配对 Mac", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = p.inkPrimary, modifier = Modifier.weight(1f))
+                if (alreadyPaired) {
+                    Text("已配对", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.green)
+                    TextButton(onClick = { showClearConfirm = true }) {
+                        Text("解除", fontSize = 12.5.sp, color = p.inkSecondary)
+                    }
+                }
+            }
             Button(
                 onClick = onScanQr,
-                modifier = Modifier.fillMaxWidth().height(46.dp),
-                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth().height(42.dp),
+                shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(p.accent.copy(alpha = 0.12f), p.accent),
                 elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
             ) {
-                Icon(Icons.Rounded.QrCodeScanner, null, modifier = Modifier.size(18.dp))
+                Icon(Icons.Rounded.QrCodeScanner, null, modifier = Modifier.size(17.dp))
                 Spacer(Modifier.width(8.dp))
                 Text("扫码配对", fontWeight = FontWeight.SemiBold, maxLines = 1)
-            }
-            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("6 位配对码", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.inkPrimary, modifier = Modifier.weight(1f))
-                TextButton(onClick = {
-                    val pasted = context.getSystemService(ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.trim()
-                    if (!pasted.isNullOrEmpty()) { code = pasted; feedback = null }
-                }) {
-                    Icon(Icons.Rounded.ContentCopy, null, tint = p.accent, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("粘贴", fontSize = 13.sp, color = p.accent)
-                }
             }
             OutlinedTextField(
                 value = code,
                 onValueChange = { code = it; feedback = null },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                placeholder = { Text("123 456", color = p.inkSecondary.copy(alpha = 0.6f)) },
-                visualTransformation = if (showKeyPlain || isPinInput) VisualTransformation.None else PasswordVisualTransformation(),
+                placeholder = { Text("输入 Mac 上的 6 位数字", fontSize = 14.sp, color = p.inkSecondary.copy(alpha = 0.65f)) },
                 trailingIcon = {
-                    if (!isPinInput) {
-                        IconButton(onClick = { showKeyPlain = !showKeyPlain }) {
-                            Icon(if (showKeyPlain) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, null, tint = p.inkSecondary)
-                        }
+                    TextButton(onClick = {
+                        val pasted = context.getSystemService(ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.trim()
+                        if (!pasted.isNullOrEmpty()) { code = pasted; feedback = null }
+                    }) {
+                        Text("粘贴", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.accent)
                     }
                 },
-                shape = RoundedCornerShape(14.dp)
+                shape = RoundedCornerShape(12.dp)
             )
             feedback?.let { Text(it, fontSize = 12.sp, color = p.amber) }
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(
-                    onClick = { showClearConfirm = true },
-                    modifier = Modifier.weight(1f).height(46.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(p.cardSubtle, p.inkPrimary),
-                    elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
-                ) { Text("清空", fontWeight = FontWeight.Medium) }
-                Button(
-                    onClick = {
-                        val keyB64 = CryptoEngine.extractPairingKey(code)
-                        if (keyB64 == null) feedback = "请输入 6 位数字配对码"
-                        else { NXLinkPrefs.saveMasterKey(context, keyB64); onSavedAndReconnect() }
-                    },
-                    modifier = Modifier.weight(2f).height(46.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(p.accent, Color.White),
-                    elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
-                ) { Text("保存并重连", fontWeight = FontWeight.SemiBold) }
-            }
-            Spacer(Modifier.height(10.dp))
+            Button(
+                onClick = {
+                    val keyB64 = CryptoEngine.extractPairingKey(code)
+                    if (keyB64 == null) feedback = "请输入 6 位数字配对码"
+                    else { NXLinkPrefs.saveMasterKey(context, keyB64); onSavedAndReconnect() }
+                },
+                modifier = Modifier.fillMaxWidth().height(42.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(p.accent, Color.White),
+                elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
+            ) { Text("保存并连接", fontWeight = FontWeight.SemiBold) }
+            Spacer(Modifier.height(6.dp))
         }
     }
 

@@ -147,13 +147,18 @@ class BleProximityClient(
         localApIsolated = apIsolated
     }
 
-    fun sendChannelPing(reportedChannel: String, apIsolated: Boolean): Boolean {
+    fun sendChannelPing(
+        reportedChannel: String,
+        apIsolated: Boolean,
+        lanIps: List<String>? = null,
+        vpnIps: List<String>? = null
+    ): Boolean {
         localReportedChannel = reportedChannel
         localApIsolated = apIsolated
         if (state != LinkState.ACTIVE) return false
         return enqueueControl(
             FrameType.PING_PONG,
-            PingPongMessage(true, System.currentTimeMillis(), reportedChannel, apIsolated).toJsonBytes()
+            PingPongMessage(true, System.currentTimeMillis(), reportedChannel, apIsolated, lanIps, vpnIps).toJsonBytes()
         )
     }
 
@@ -477,6 +482,8 @@ class BleProximityClient(
             FrameType.NOTIFICATION_SYNC -> listener.onNotificationSync(NotificationSyncMessage.parse(plain))
             FrameType.PING_PONG -> {
                 val pp = PingPongMessage.parse(plain)
+                if (pp.lanIps != null) peerLanIps = pp.lanIps
+                if (pp.vpnIps != null) peerVpnIps = pp.vpnIps
                 listener.onPingPong(pp)
                 if (pp.ping) {
                     enqueueControl(

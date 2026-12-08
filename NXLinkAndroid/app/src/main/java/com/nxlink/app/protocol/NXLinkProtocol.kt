@@ -209,23 +209,35 @@ data class PingPongMessage(
     val ping: Boolean,
     val ts: Long,
     val reportedChannel: String? = null,
-    val apIsolated: Boolean? = null
+    val apIsolated: Boolean? = null,
+    val lanIps: List<String>? = null,
+    val vpnIps: List<String>? = null
 ) {
     fun toJsonBytes(): ByteArray = JSONObject().apply {
         put("ping", ping)
         put("ts", ts)
         if (reportedChannel != null) put("reportedChannel", reportedChannel)
         if (apIsolated != null) put("apIsolated", apIsolated)
+        if (lanIps != null) put("lanIps", JSONArray().apply { lanIps.forEach { put(it) } })
+        if (vpnIps != null) put("vpnIps", JSONArray().apply { vpnIps.forEach { put(it) } })
     }.toString().toByteArray(Charsets.UTF_8)
 
     companion object {
         fun parse(bytes: ByteArray): PingPongMessage = JSONObject(String(bytes, Charsets.UTF_8)).run {
             val iso = if (has("apIsolated") && !isNull("apIsolated")) optBoolean("apIsolated") else null
+            val lan = if (has("lanIps") && !isNull("lanIps")) {
+                optJSONArray("lanIps")?.let { arr -> (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } } }
+            } else null
+            val vpn = if (has("vpnIps") && !isNull("vpnIps")) {
+                optJSONArray("vpnIps")?.let { arr -> (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } } }
+            } else null
             PingPongMessage(
                 optBoolean("ping", true),
                 optLong("ts", 0L),
                 optNullableString("reportedChannel"),
-                iso
+                iso,
+                lan,
+                vpn
             )
         }
     }

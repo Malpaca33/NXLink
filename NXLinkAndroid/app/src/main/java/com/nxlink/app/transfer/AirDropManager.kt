@@ -121,6 +121,7 @@ class AirDropManager(
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private val probeServerLock = Any()
     private var probeServerSocket: ServerSocket? = null
     private var probeAcceptJob: Job? = null
@@ -247,31 +248,37 @@ class AirDropManager(
 
     fun startNetworkMonitor() {
         ensureProbeListener()
-        if (networkCallback != null) return
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                lastObservedApIsolation = false
-                reprobeNetworkChannel(resetPeerTruth = true)
+        if (networkCallback == null) {
+            val wifiCb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = scheduleNetworkReprobe()
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = scheduleNetworkReprobe()
+                override fun onLost(network: Network) = scheduleNetworkReprobe()
             }
-            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                lastObservedApIsolation = false
-                reprobeNetworkChannel(resetPeerTruth = true)
-            }
-            override fun onLost(network: Network) {
-                lastObservedApIsolation = false
-                reprobeNetworkChannel(resetPeerTruth = true)
+            val wifiReq = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+            runCatching {
+                cm.registerNetworkCallback(wifiReq, wifiCb)
+                networkCallback = wifiCb
             }
         }
-        val req = NetworkRequest.Builder()
-            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-            .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
-            .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
-            .build()
-        runCatching {
-            cm.registerNetworkCallback(req, cb)
-            networkCallback = cb
+        if (defaultNetworkCallback == null) {
+            val defCb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = scheduleNetworkReprobe()
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) = scheduleNetworkReprobe()
+                override fun onLost(network: Network) = scheduleNetworkReprobe()
+            }
+            runCatching {
+                cm.registerDefaultNetworkCallback(defCb)
+                defaultNetworkCallback = defCb
+            }
         }
+    }
+
+    private fun scheduleNetworkReprobe() {
+        lastObservedApIsolation = false
+        reprobeNetworkChannel(resetPeerTruth = true, delayMs = 350L)
     }
 
     fun localProbeTcpPort(): Int? {
@@ -326,10 +333,15 @@ class AirDropManager(
             runCatching { probeServerSocket?.close() }
             probeServerSocket = null
         }
-        val cb = networkCallback ?: return
-        networkCallback = null
         val cm = context.getSystemService(ConnectivityManager::class.java)
-        runCatching { cm?.unregisterNetworkCallback(cb) }
+        networkCallback?.let { cb ->
+            networkCallback = null
+            runCatching { cm?.unregisterNetworkCallback(cb) }
+        }
+        defaultNetworkCallback?.let { cb ->
+            defaultNetworkCallback = null
+            runCatching { cm?.unregisterNetworkCallback(cb) }
+        }
     }
 
     fun resetChannelTruth() {
@@ -356,7 +368,7 @@ class AirDropManager(
         onChannelChanged(reconciled.channel, reconciled.hint, reconciled.apIsolated)
     }
 
-    fun reprobeNetworkChannel(resetPeerTruth: Boolean = true) {
+    fun reprobeNetworkChannel(resetPeerTruth: Boolean = true, delayMs: Long = 0L) {
         channelProbeJob?.cancel()
         val client = clientProvider()
         if (client == null || client.currentState != BleProximityClient.LinkState.ACTIVE) {
@@ -369,13 +381,15 @@ class AirDropManager(
             }
         }
         channelProbeJob = scope.launch(Dispatchers.IO) {
+            if (delayMs > 0L) delay(delayMs)
             ensureProbeListener()
             val snap = collectLocalIpSnapshot()
             val wifiNet = activeWifiNetwork()
             val peerPort = client.peerTcpPort
             val peerLanIps = client.peerLanIps
             val peerVpnIps = client.peerVpnIps
-            val candidates = if (peerPort > 0) {
+            val canTryTcp = peerPort > 0 && (wifiNet != null || snap.lanIps.isNotEmpty() || snap.vpnIps.isNotEmpty())
+            val candidates = if (canTryTcp) {
                 TransportNegotiation.rankTcpCandidates(
                     peerLanIps = peerLanIps,
                     peerVpnIps = peerVpnIps,
@@ -383,7 +397,7 @@ class AirDropManager(
                     hasWifiNetwork = wifiNet != null
                 )
             } else emptyList()
-            val reached = if (peerPort > 0 && candidates.isNotEmpty()) {
+            val reached = if (canTryTcp && candidates.isNotEmpty()) {
                 raceReachabilityTcpProbe(candidates, wifiNet, peerPort, client.activeMasterKey())
             } else null
             if (client.currentState != BleProximityClient.LinkState.ACTIVE) return@launch
@@ -392,21 +406,27 @@ class AirDropManager(
                 localLanIps = snap.lanIps,
                 peerLanIps = peerLanIps,
                 hasLocalWifi = wifiNet != null,
-                probedTcp = peerPort > 0 && candidates.isNotEmpty()
+                probedTcp = canTryTcp && candidates.isNotEmpty()
             )
-            Log.i(TAG, "通道探测完成 local=${localTruth.reportedChannel} apIso=${localTruth.apIsolated} peerPort=$peerPort candidates=${candidates.size}")
-            publishLocalChannelTruth(client, localTruth, sendPing = true)
+            Log.i(TAG, "通道探测完成 local=${localTruth.reportedChannel} apIso=${localTruth.apIsolated} localLan=${snap.lanIps.size} peerPort=$peerPort candidates=${candidates.size}")
+            publishLocalChannelTruth(client, localTruth, sendPing = true, localSnap = snap)
         }
     }
 
-    private fun publishLocalChannelTruth(client: BleProximityClient, localTruth: ChannelTruth, sendPing: Boolean) {
+    private fun publishLocalChannelTruth(
+        client: BleProximityClient,
+        localTruth: ChannelTruth,
+        sendPing: Boolean,
+        localSnap: LocalIpSnapshot? = null
+    ) {
         val reconciled = synchronized(channelTruthLock) {
             localChannelTruth = localTruth
             TransportNegotiation.reconcileChannelTruth(localTruth, peerChannelTruth)
         }
         lastObservedApIsolation = reconciled.apIsolated
         if (sendPing) {
-            client.sendChannelPing(localTruth.reportedChannel, localTruth.apIsolated)
+            val snap = localSnap ?: collectLocalIpSnapshot()
+            client.sendChannelPing(localTruth.reportedChannel, localTruth.apIsolated, snap.lanIps, snap.vpnIps)
         } else {
             client.updateLocalChannelTruth(localTruth.reportedChannel, localTruth.apIsolated)
         }
@@ -1109,6 +1129,7 @@ class AirDropManager(
                     if (epoch != null && epoch < outPending.upgradeEpoch) return
                     if (epoch != null) outPending.upgradeEpoch = epoch
                     outPending.upgradeReady = true
+                    outPending.lastAckAtMs = SystemClock.elapsedRealtime()
                     if (upgrade.ackedOffsets != null && upgrade.ackedOffsets.size == outPending.files.size) {
                         outPending.pendingRewindOffsets = upgrade.ackedOffsets
                     }
@@ -1321,13 +1342,13 @@ class AirDropManager(
         var currentSock: BluetoothSocket? = null
         try {
             runCatching { if (adapter.isDiscovering) adapter.cancelDiscovery() }
-            withTimeoutOrNull(3_200L) {
+            withTimeoutOrNull(2_400L) {
                 val attempts = listOf(
-                    { device.createInsecureRfcommSocketToServiceRecord(NXLinkProtocol.RFCOMM_UUID) },
                     {
                         val m = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
                         m.invoke(device, channel) as BluetoothSocket
-                    }
+                    },
+                    { device.createInsecureRfcommSocketToServiceRecord(NXLinkProtocol.RFCOMM_UUID) }
                 )
                 for (factory in attempts) {
                     val sock = runCatching { factory() }.getOrNull() ?: continue

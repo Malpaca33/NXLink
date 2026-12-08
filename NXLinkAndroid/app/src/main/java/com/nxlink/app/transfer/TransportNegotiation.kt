@@ -207,6 +207,18 @@ object TransportNegotiation {
 
     fun reconcileChannelTruth(local: ChannelTruth, peer: ChannelTruth?): ChannelTruth {
         if (peer == null) return local
+        if (local.reportedChannel == CHANNEL_USB || peer.reportedChannel == CHANNEL_USB) {
+            return if (local.reportedChannel == CHANNEL_USB) local else peer
+        }
+        if (local.reportedChannel == CHANNEL_WIFI || peer.reportedChannel == CHANNEL_WIFI) {
+            return if (local.reportedChannel == CHANNEL_WIFI) local else peer
+        }
+        if (local.reportedChannel == CHANNEL_BLE && !local.apIsolated) {
+            return local
+        }
+        if (peer.reportedChannel == CHANNEL_BLE && !peer.apIsolated) {
+            return peer
+        }
         return if (wireRank(local.reportedChannel) >= wireRank(peer.reportedChannel)) local else peer
     }
 
