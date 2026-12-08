@@ -77,12 +77,17 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -125,6 +130,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -139,8 +145,10 @@ import com.nxlink.app.protocol.CryptoEngine
 import com.nxlink.app.service.DaemonState
 import com.nxlink.app.service.NXLinkDaemonService
 import com.nxlink.app.service.NXLinkPrefs
+import com.nxlink.app.service.NXNotificationListenerService
 import com.nxlink.app.service.ReceivedFileEntry
 import com.nxlink.app.service.RecentClip
+import com.nxlink.app.transfer.ActiveChannel
 import com.nxlink.app.transfer.TransferProgress
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -288,10 +296,16 @@ private fun HomeScreen(p: ApplePalette) {
     val bgCapable by DaemonState.backgroundCapable.collectAsState()
     val outboundTransfer by DaemonState.outboundTransfer.collectAsState()
     val inboundTransfer by DaemonState.inboundTransfer.collectAsState()
+    val sessionFingerprint by DaemonState.sessionFingerprint.collectAsState()
+    val activeChannel by DaemonState.activeChannel.collectAsState()
+    val channelHint by DaemonState.channelHint.collectAsState()
+    val apIsolationSuspected by DaemonState.apIsolationSuspected.collectAsState()
 
     var bluetoothOn by remember { mutableStateOf(true) }
     var shizukuRunning by remember { mutableStateOf(false) }
     var shizukuAuthed by remember { mutableStateOf(false) }
+    var notifListenerGranted by remember { mutableStateOf(NXNotificationListenerService.isPermissionGranted(context)) }
+    var pairFingerprint by remember { mutableStateOf(NXLinkPrefs.pairFingerprint(context)) }
     var showPairing by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var toast by remember { mutableStateOf<String?>(null) }
@@ -360,7 +374,9 @@ private fun HomeScreen(p: ApplePalette) {
             bluetoothOn = btManager?.adapter?.isEnabled == true
             shizukuRunning = ShizukuBridge.isRunning()
             shizukuAuthed = ShizukuBridge.isAuthorized()
+            notifListenerGranted = NXNotificationListenerService.isPermissionGranted(context)
             hasCode = CryptoEngine.isMasterKeyValid(NXLinkPrefs.masterKeyB64(context) ?: "")
+            pairFingerprint = NXLinkPrefs.pairFingerprint(context)
             delay(1200)
         }
     }
@@ -375,10 +391,11 @@ private fun HomeScreen(p: ApplePalette) {
     }
     val heroDeviceTitle = if (state == LinkState.ACTIVE) (peerName ?: "Mac") else null
     val heroSubtitle = when {
-        missingPermission -> "允许蓝牙与通知后即可近场直连"
-        !bluetoothOn -> "打开蓝牙即可自动发现附近的 Mac"
-        !hasCode -> "点右上角「配对」扫码或粘贴 Mac 配对码"
-        state == LinkState.ACTIVE -> "剪贴板与隔空投送已就绪"
+        missingPermission -> "允许蓝牙与通知权限"
+        !bluetoothOn -> "请开启蓝牙"
+        !hasCode -> "请扫码或输入 6 位配对码"
+        apIsolationSuspected && channelHint != null -> channelHint!!
+        state == LinkState.ACTIVE -> "剪贴板 · 投送 · 通知已就绪"
         else -> state.hint
     }
 
@@ -441,7 +458,18 @@ private fun HomeScreen(p: ApplePalette) {
                                         if (bgReady) {
                                             StatusPill(Icons.Rounded.Bolt, "后台", p.green)
                                         }
-                                        StatusPill(Icons.Rounded.Lock, "端到端加密", p.accent)
+                                        val channelIcon = when (activeChannel) {
+                                            ActiveChannel.USB -> Icons.Rounded.Usb
+                                            ActiveChannel.WIFI -> Icons.Rounded.Wifi
+                                            else -> Icons.Rounded.Bluetooth
+                                        }
+                                        val channelTint = when {
+                                            apIsolationSuspected -> p.amber
+                                            activeChannel == ActiveChannel.USB -> p.green
+                                            else -> p.accent
+                                        }
+                                        val channelLabel = if (activeChannel == ActiveChannel.NONE) ActiveChannel.BLE.badge else activeChannel.badge
+                                        StatusPill(channelIcon, channelLabel, channelTint)
                                     }
                                     Text(devTitle, fontSize = 19.sp, fontWeight = FontWeight.Bold, lineHeight = 24.sp, color = p.inkPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 } else {
@@ -454,7 +482,40 @@ private fun HomeScreen(p: ApplePalette) {
                                         StatusPill(Icons.Rounded.Lock, "端到端加密", p.accent)
                                     }
                                 }
-                                Text(sub, fontSize = 12.5.sp, color = p.inkSecondary)
+                                Text(sub, fontSize = 12.5.sp, color = if (apIsolationSuspected) p.amber else p.inkSecondary)
+                            }
+                        }
+                    }
+
+                    pairFingerprint?.let { fp ->
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = p.cardSubtle.copy(alpha = 0.72f)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Rounded.Shield, null, tint = p.accent, modifier = Modifier.size(16.dp))
+                                Text(
+                                    text = fp.formatted,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = p.inkPrimary
+                                )
+                                Spacer(Modifier.weight(1f))
+                                sessionFingerprint?.let { sfp ->
+                                    Text(
+                                        text = sfp,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = p.green
+                                    )
+                                }
                             }
                         }
                     }
@@ -468,23 +529,42 @@ private fun HomeScreen(p: ApplePalette) {
                         else -> "开启同步"
                     }
 
-                    Button(
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            when {
-                                missingPermission -> permissionLauncher.launch(permissions)
-                                !bluetoothOn -> runCatching { bluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) }
-                                !hasCode -> showPairing = true
-                                isRunning -> { NXLinkDaemonService.stop(context); toast = "同步已暂停" }
-                                else -> { NXLinkDaemonService.start(context); toast = "正在寻找附近的 Mac" }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                when {
+                                    missingPermission -> permissionLauncher.launch(permissions)
+                                    !bluetoothOn -> runCatching { bluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) }
+                                    !hasCode -> showPairing = true
+                                    isRunning -> { NXLinkDaemonService.stop(context); toast = "同步已暂停" }
+                                    else -> { NXLinkDaemonService.start(context); toast = "正在寻找附近的 Mac" }
+                                }
+                            },
+                            modifier = Modifier.weight(1f).height(46.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(primaryBtnColor, if (isRunning) p.inkPrimary else Color.White),
+                            elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
+                        ) {
+                            Text(primaryBtnText, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        if (hasCode && isRunning && !missingPermission && bluetoothOn) {
+                            Button(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    NXLinkDaemonService.reconnectAndReprobe(context)
+                                    toast = "正在重连并探测通道"
+                                },
+                                modifier = Modifier.weight(1f).height(46.dp),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(p.accent.copy(alpha = 0.14f), p.accent),
+                                elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
+                            ) {
+                                Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("重连探测", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                             }
-                        },
-                        modifier = Modifier.fillMaxWidth().height(46.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(primaryBtnColor, if (isRunning) p.inkPrimary else Color.White),
-                        elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
-                    ) {
-                        Text(primaryBtnText, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
             }
@@ -610,10 +690,11 @@ private fun HomeScreen(p: ApplePalette) {
             onDismiss = { showPairing = false },
             onSavedAndReconnect = {
                 hasCode = true
+                pairFingerprint = NXLinkPrefs.pairFingerprint(context)
                 showPairing = false
                 if (NXLinkDaemonService.isRunning) NXLinkDaemonService.reloadConfig(context)
                 else NXLinkDaemonService.start(context)
-                toast = "已保存至系统密钥库，正在重连"
+                toast = "已保存并重连"
             }
         )
     }
@@ -623,6 +704,7 @@ private fun HomeScreen(p: ApplePalette) {
             p = p,
             shizukuRunning = shizukuRunning,
             shizukuAuthed = shizukuAuthed,
+            notifListenerGranted = notifListenerGranted,
             onToast = { toast = it },
             onDismiss = { showSettings = false }
         )
@@ -904,6 +986,12 @@ private fun PairingBottomSheet(
     var feedback by remember { mutableStateOf<String?>(null) }
     var showClearConfirm by remember { mutableStateOf(false) }
     var showKeyPlain by remember { mutableStateOf(false) }
+    val resolvedKey = remember(code) { CryptoEngine.extractPairingKey(code) }
+    val previewFp = remember(resolvedKey) { resolvedKey?.let { CryptoEngine.pairFingerprintFromBase64(it) } }
+    val isPinInput = remember(code) {
+        val stripped = code.trim()
+        stripped.isNotEmpty() && stripped.length <= 10 && stripped.all { it.isDigit() || it == ' ' || it == '-' }
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = p.card, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)) {
         Column(
@@ -928,10 +1016,10 @@ private fun PairingBottomSheet(
                 Text("扫码配对", fontWeight = FontWeight.SemiBold, maxLines = 1)
             }
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("或手动粘贴 Mac 配对码", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.inkPrimary, modifier = Modifier.weight(1f))
+                Text("6 位配对码或密钥", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.inkPrimary, modifier = Modifier.weight(1f))
                 TextButton(onClick = {
                     val pasted = context.getSystemService(ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.trim()
-                    if (!pasted.isNullOrEmpty()) { code = CryptoEngine.extractPairingKey(pasted) ?: pasted; feedback = null }
+                    if (!pasted.isNullOrEmpty()) { code = pasted; feedback = null }
                 }) {
                     Icon(Icons.Rounded.ContentCopy, null, tint = p.accent, modifier = Modifier.size(14.dp))
                     Spacer(Modifier.width(4.dp))
@@ -943,14 +1031,41 @@ private fun PairingBottomSheet(
                 onValueChange = { code = it; feedback = null },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                visualTransformation = if (showKeyPlain) VisualTransformation.None else PasswordVisualTransformation(),
+                placeholder = { Text("123 456", color = p.inkSecondary.copy(alpha = 0.6f)) },
+                visualTransformation = if (showKeyPlain || isPinInput) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
-                    IconButton(onClick = { showKeyPlain = !showKeyPlain }) {
-                        Icon(if (showKeyPlain) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, null, tint = p.inkSecondary)
+                    if (!isPinInput) {
+                        IconButton(onClick = { showKeyPlain = !showKeyPlain }) {
+                            Icon(if (showKeyPlain) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, null, tint = p.inkSecondary)
+                        }
                     }
                 },
                 shape = RoundedCornerShape(14.dp)
             )
+            previewFp?.let { fp ->
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = p.cardSubtle.copy(alpha = 0.75f)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.Shield, null, tint = p.accent, modifier = Modifier.size(16.dp))
+                        Text("安全指纹", fontSize = 12.5.sp, color = p.inkSecondary)
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            text = fp.formatted,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            color = p.inkPrimary
+                        )
+                    }
+                }
+            }
             feedback?.let { Text(it, fontSize = 12.sp, color = p.amber) }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
@@ -962,9 +1077,9 @@ private fun PairingBottomSheet(
                 ) { Text("清空", fontWeight = FontWeight.Medium) }
                 Button(
                     onClick = {
-                        val trimmed = code.trim()
-                        if (!CryptoEngine.isMasterKeyValid(trimmed)) feedback = "配对码格式不完整"
-                        else { NXLinkPrefs.saveMasterKey(context, trimmed); onSavedAndReconnect() }
+                        val keyB64 = CryptoEngine.extractPairingKey(code)
+                        if (keyB64 == null) feedback = "请输入 6 位数字配对码或有效密钥"
+                        else { NXLinkPrefs.saveMasterKey(context, keyB64); onSavedAndReconnect() }
                     },
                     modifier = Modifier.weight(2f).height(46.dp),
                     shape = RoundedCornerShape(14.dp),
@@ -1004,6 +1119,7 @@ private fun SettingsBottomSheet(
     p: ApplePalette,
     shizukuRunning: Boolean,
     shizukuAuthed: Boolean,
+    notifListenerGranted: Boolean,
     onToast: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1012,6 +1128,7 @@ private fun SettingsBottomSheet(
     var pauseScreenOff by remember { mutableStateOf(NXLinkPrefs.pauseWhenScreenOff(context)) }
     var skipSensitive by remember { mutableStateOf(NXLinkPrefs.skipSensitive(context)) }
     var syncMacClipImages by remember { mutableStateOf(NXLinkPrefs.syncMacClipImages(context)) }
+    var notifSyncEnabled by remember { mutableStateOf(NXLinkPrefs.notificationSyncEnabled(context)) }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = p.card, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)) {
         Column(
@@ -1024,11 +1141,28 @@ private fun SettingsBottomSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text("同步与安全设置", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = p.inkPrimary)
-            SettingSwitchRow("熄屏暂停同步", "锁屏后停止轮询剪贴板，省电且防误触", pauseScreenOff, p) {
+            SettingSwitchRow("验证码通知同步", "", notifSyncEnabled, p) { enabled ->
+                notifSyncEnabled = enabled
+                NXLinkPrefs.setNotificationSyncEnabled(context, enabled)
+                if (enabled && !notifListenerGranted) {
+                    NXNotificationListenerService.openPermissionSettings(context)
+                }
+            }
+            if (!notifListenerGranted) {
+                ChecklistRow(
+                    Icons.Rounded.Notifications,
+                    "通知读取权限",
+                    "未授权",
+                    "去授权",
+                    p
+                ) { NXNotificationListenerService.openPermissionSettings(context) }
+            }
+            HorizontalDivider(color = p.divider)
+            SettingSwitchRow("熄屏暂停同步", "", pauseScreenOff, p) {
                 pauseScreenOff = it; NXLinkPrefs.setPauseWhenScreenOff(context, it)
             }
             HorizontalDivider(color = p.divider)
-            SettingSwitchRow("拦截密码管理器敏感条目", "普通密钥默认加密直传；仅拦截系统标记为敏感的密码", skipSensitive, p) {
+            SettingSwitchRow("拦截敏感密码条目", "", skipSensitive, p) {
                 skipSensitive = it; NXLinkPrefs.setSkipSensitive(context, it)
             }
             HorizontalDivider(color = p.divider)
@@ -1037,65 +1171,22 @@ private fun SettingsBottomSheet(
             }
             HorizontalDivider(color = p.divider)
 
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("后台剪贴板与保活", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.inkSecondary)
-                if (shizukuAuthed) {
-                    ChecklistRow(
-                        Icons.Rounded.Bolt,
-                        "后台全自动同步（Shizuku）",
-                        "已授权，在任意应用复制自动同步到 Mac",
-                        "已开启",
-                        p
-                    ) { onToast("Shizuku 后台全自动同步运行中") }
-                } else if (shizukuRunning) {
-                    ChecklistRow(
-                        Icons.Rounded.Shield,
-                        "授权 Shizuku 后台全自动同步",
-                        "检测到 Shizuku 正在运行，授权后任意应用复制自动同步",
-                        "授权",
-                        p
-                    ) { ShizukuBridge.requestPermission() }
-                } else {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        color = p.cardSubtle.copy(alpha = 0.7f)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(Icons.Rounded.Bolt, null, tint = p.accent, modifier = Modifier.size(16.dp))
-                            Text(
-                                "免权限推送：选中文字点「发到 Mac」，或下拉通知栏 / 控制中心点「推送到 Mac」；启用 Shizuku 可自动后台同步",
-                                fontSize = 12.sp,
-                                lineHeight = 17.sp,
-                                color = p.inkSecondary
-                            )
-                        }
-                    }
-                }
-            }
-
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = p.cardSubtle.copy(alpha = 0.7f)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(Icons.Rounded.Lock, null, tint = p.inkSecondary, modifier = Modifier.size(16.dp))
-                    Text(
-                        "后台保活：在系统多任务界面下拉锁定 NXLink，可防锁屏断连",
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
-                        color = p.inkSecondary
-                    )
-                }
+            if (shizukuAuthed) {
+                ChecklistRow(
+                    Icons.Rounded.Bolt,
+                    "Shizuku 后台同步",
+                    "已授权",
+                    "运行中",
+                    p
+                ) { onToast("Shizuku 后台同步运行中") }
+            } else if (shizukuRunning) {
+                ChecklistRow(
+                    Icons.Rounded.Shield,
+                    "Shizuku 后台同步",
+                    "待授权",
+                    "授权",
+                    p
+                ) { ShizukuBridge.requestPermission() }
             }
             Spacer(Modifier.height(10.dp))
         }

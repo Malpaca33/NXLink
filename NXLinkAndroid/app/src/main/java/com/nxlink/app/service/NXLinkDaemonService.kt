@@ -16,6 +16,7 @@ import com.nxlink.app.clipboard.ClipboardProvider
 import com.nxlink.app.clipboard.ShizukuBridge
 import com.nxlink.app.clipboard.SmartClipboardProvider
 import com.nxlink.app.protocol.*
+import com.nxlink.app.transfer.ActiveChannel
 import com.nxlink.app.transfer.AirDropManager
 import com.nxlink.app.transfer.TransferProgress
 import com.nxlink.app.ui.MainActivity
@@ -61,6 +62,10 @@ object DaemonState {
     val backgroundCapable = MutableStateFlow(false)
     val outboundTransfer = MutableStateFlow<TransferProgress?>(null)
     val inboundTransfer = MutableStateFlow<TransferProgress?>(null)
+    val sessionFingerprint = MutableStateFlow<String?>(null)
+    val activeChannel = MutableStateFlow(ActiveChannel.NONE)
+    val channelHint = MutableStateFlow<String?>(null)
+    val apIsolationSuspected = MutableStateFlow(false)
     fun log(line: String) { logs.update { (it + line).takeLast(80) } }
 }
 
@@ -70,18 +75,25 @@ object NXLinkPrefs {
     private const val KEY_PAUSE_SCREEN_OFF = "pause_screen_off"
     private const val KEY_SKIP_SENSITIVE = "skip_sensitive"
     private const val KEY_SYNC_MAC_CLIP_IMAGES = "sync_mac_clip_images"
+    private const val KEY_NOTIFICATION_SYNC = "notification_sync_enabled"
+    private const val KEY_ALLOWED_NOTIF_PACKAGES = "allowed_notif_packages"
 
     fun prefs(context: Context): SharedPreferences = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
     fun masterKeyB64(context: Context): String? = SecureKeyStore.loadMasterKeyBase64(prefs(context))
     fun saveMasterKey(context: Context, base64: String) = SecureKeyStore.saveMasterKeyBase64(prefs(context), base64)
     fun clearMasterKey(context: Context) = SecureKeyStore.clearMasterKey(prefs(context))
     fun masterKeyBytes(context: Context): ByteArray? = masterKeyB64(context)?.let { CryptoEngine.fromBase64(it) }?.takeIf { it.size == 32 }
+    fun pairFingerprint(context: Context): CryptoEngine.SecurityFingerprint? = masterKeyBytes(context)?.let { CryptoEngine.pairFingerprint(it) }
     fun pauseWhenScreenOff(context: Context): Boolean = prefs(context).getBoolean(KEY_PAUSE_SCREEN_OFF, true)
     fun setPauseWhenScreenOff(context: Context, value: Boolean) { prefs(context).edit().putBoolean(KEY_PAUSE_SCREEN_OFF, value).apply() }
     fun skipSensitive(context: Context): Boolean = prefs(context).getBoolean(KEY_SKIP_SENSITIVE, true)
     fun setSkipSensitive(context: Context, value: Boolean) { prefs(context).edit().putBoolean(KEY_SKIP_SENSITIVE, value).apply() }
     fun syncMacClipImages(context: Context): Boolean = prefs(context).getBoolean(KEY_SYNC_MAC_CLIP_IMAGES, true)
     fun setSyncMacClipImages(context: Context, value: Boolean) { prefs(context).edit().putBoolean(KEY_SYNC_MAC_CLIP_IMAGES, value).apply() }
+    fun notificationSyncEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY_NOTIFICATION_SYNC, false)
+    fun setNotificationSyncEnabled(context: Context, value: Boolean) { prefs(context).edit().putBoolean(KEY_NOTIFICATION_SYNC, value).apply() }
+    fun allowedNotificationPackages(context: Context): Set<String> = prefs(context).getStringSet(KEY_ALLOWED_NOTIF_PACKAGES, emptySet())?.toSet() ?: emptySet()
+    fun setAllowedNotificationPackages(context: Context, packages: Set<String>) { prefs(context).edit().putStringSet(KEY_ALLOWED_NOTIF_PACKAGES, packages).apply() }
 
     fun deviceId(context: Context): String {
         val p = prefs(context)
@@ -138,6 +150,7 @@ class NXLinkDaemonService : Service() {
         const val ACTION_SEND_URIS = "com.nxlink.app.action.SEND_URIS"
         const val ACTION_CANCEL_TRANSFER = "com.nxlink.app.action.CANCEL_TRANSFER"
         const val ACTION_CLEAR_AIRDROP_NOTIFS = "com.nxlink.app.action.CLEAR_AIRDROP_NOTIFS"
+        const val ACTION_RECONNECT_PROBE = "com.nxlink.app.action.RECONNECT_PROBE"
         const val EXTRA_CLIP_TEXT = "clip_text"
         const val EXTRA_URIS = "uris"
         const val EXTRA_TRANSFER_ID = "transfer_id"
@@ -188,6 +201,21 @@ class NXLinkDaemonService : Service() {
                 })
             }
         }
+        fun sendNotificationSync(context: Context, msg: NotificationSyncMessage, force: Boolean = false): Boolean {
+            if (!force && !NXLinkPrefs.notificationSyncEnabled(context)) return false
+            val svc = runningInstance ?: return false
+            return svc.dispatchNotificationSync(msg)
+        }
+        fun reconnectAndReprobe(context: Context) {
+            val svc = runningInstance
+            if (svc != null) {
+                svc.reconnectAndReprobeInternal()
+                return
+            }
+            if (NXLinkPrefs.masterKeyBytes(context) != null) {
+                start(context)
+            }
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -200,9 +228,23 @@ class NXLinkDaemonService : Service() {
     private val pendingAirDropNotifs = mutableListOf<Triple<String, String, Boolean>>()
 
     private val listener = object : BleProximityClient.Listener {
-        override fun onStateChanged(state: BleProximityClient.LinkState) { DaemonState.state.value = state; notifyDaemon(state.label) }
+        override fun onStateChanged(state: BleProximityClient.LinkState) {
+            DaemonState.state.value = state
+            if (state != BleProximityClient.LinkState.ACTIVE) {
+                DaemonState.activeChannel.value = ActiveChannel.NONE
+                DaemonState.channelHint.value = null
+                DaemonState.apIsolationSuspected.value = false
+            }
+            notifyDaemon(state.label)
+        }
         override fun onRssiChanged(smoothedRssi: Int) { DaemonState.rssi.value = smoothedRssi }
-        override fun onPeerVerified(peerName: String, peerDeviceId: String) { DaemonState.peerName.value = peerName }
+        override fun onPeerVerified(peerName: String, peerDeviceId: String) {
+            DaemonState.peerName.value = peerName
+            if (::airDrop.isInitialized) airDrop.reprobeNetworkChannel()
+        }
+        override fun onSessionFingerprintChanged(fingerprint: String?) {
+            DaemonState.sessionFingerprint.value = fingerprint
+        }
         override fun onTransferOffer(offer: TransferOfferMessage) { airDrop.onTransferOffer(offer) }
         override fun onTransferDecision(decision: TransferDecisionMessage) { airDrop.onTransferDecision(decision) }
         override fun onTransferUpgrade(upgrade: TransferUpgradeMessage) { airDrop.onTransferUpgrade(upgrade) }
@@ -248,10 +290,26 @@ class NXLinkDaemonService : Service() {
                 DaemonState.sentFiles.update { (listOf(ReceivedFileEntry(fileName, mimeType, sizeBytes, openUri, time, thumbUri)) + it).take(30) }
                 recordClip("手机", "隔空投送 · $fileName", isFile = true, thumbnailUri = thumbUri)
                 notifyDaemon(DaemonState.state.value.label)
+            },
+            onChannelChanged = { channel, hint, apIsolated ->
+                DaemonState.activeChannel.value = channel
+                DaemonState.channelHint.value = hint
+                DaemonState.apIsolationSuspected.value = apIsolated
             }
         )
+        airDrop.startNetworkMonitor()
 
-        client = BleProximityClient(this, masterKey, NXLinkPrefs.deviceId(this), NXLinkPrefs.deviceName(this), listener)
+        client = BleProximityClient(
+            context = this,
+            masterKey = masterKey,
+            deviceId = NXLinkPrefs.deviceId(this),
+            deviceName = NXLinkPrefs.deviceName(this),
+            listener = listener,
+            localIpsProvider = {
+                val snap = airDrop.collectLocalIpSnapshot()
+                snap.lanIps to snap.vpnIps
+            }
+        )
         clipboard.start(
             onLocalText = { text ->
                 lastLocalCopyAtMs = System.currentTimeMillis()
@@ -283,6 +341,21 @@ class NXLinkDaemonService : Service() {
 
     internal fun syncForegroundClipboardInternal() {
         if (::clipboard.isInitialized) clipboard.syncForegroundNow()
+    }
+
+    internal fun dispatchNotificationSync(msg: NotificationSyncMessage): Boolean {
+        if (!::client.isInitialized) return false
+        val ok = client.sendNotificationSync(msg)
+        if (ok) {
+            Log.i(TAG, "已发送通知同步 id=${msg.id} app=${msg.appName} isOtp=${msg.isOtp}")
+            DaemonState.log("通知同步 → Mac：${msg.appName}${msg.otpCode?.let { " ($it)" } ?: ""}")
+        }
+        return ok
+    }
+
+    internal fun reconnectAndReprobeInternal() {
+        if (::airDrop.isInitialized) airDrop.reprobeNetworkChannel()
+        if (::client.isInitialized) client.reconnectNow()
     }
 
     private fun emitTransfer(flow: MutableStateFlow<TransferProgress?>, p: TransferProgress?) {
@@ -324,6 +397,9 @@ class NXLinkDaemonService : Service() {
             ACTION_CLEAR_AIRDROP_NOTIFS -> {
                 synchronized(pendingAirDropNotifs) { pendingAirDropNotifs.clear() }
             }
+            ACTION_RECONNECT_PROBE -> {
+                reconnectAndReprobeInternal()
+            }
             ACTION_RELOAD_CONFIG -> {
                 val masterKey = NXLinkPrefs.masterKeyBytes(this)
                 if (masterKey == null) {
@@ -331,7 +407,17 @@ class NXLinkDaemonService : Service() {
                     return START_NOT_STICKY
                 }
                 if (started && ::client.isInitialized) client.stop()
-                client = BleProximityClient(this, masterKey, NXLinkPrefs.deviceId(this), NXLinkPrefs.deviceName(this), listener)
+                client = BleProximityClient(
+                    context = this,
+                    masterKey = masterKey,
+                    deviceId = NXLinkPrefs.deviceId(this),
+                    deviceName = NXLinkPrefs.deviceName(this),
+                    listener = listener,
+                    localIpsProvider = {
+                        val snap = airDrop.collectLocalIpSnapshot()
+                        snap.lanIps to snap.vpnIps
+                    }
+                )
                 client.start()
                 started = true
                 isRunning = true
@@ -343,12 +429,17 @@ class NXLinkDaemonService : Service() {
 
     override fun onDestroy() {
         if (runningInstance === this) runningInstance = null
+        if (::airDrop.isInitialized) airDrop.shutdown()
         if (started) { client.stop(); clipboard.stop() }
         isRunning = false
         DaemonState.state.value = BleProximityClient.LinkState.IDLE
         DaemonState.backend.value = "未启动"
         DaemonState.backgroundCapable.value = false
         DaemonState.peerName.value = null
+        DaemonState.sessionFingerprint.value = null
+        DaemonState.activeChannel.value = ActiveChannel.NONE
+        DaemonState.channelHint.value = null
+        DaemonState.apIsolationSuspected.value = false
         DaemonState.outboundTransfer.value = null
         DaemonState.inboundTransfer.value = null
         notificationManager.cancel(NOTIFICATION_ID)

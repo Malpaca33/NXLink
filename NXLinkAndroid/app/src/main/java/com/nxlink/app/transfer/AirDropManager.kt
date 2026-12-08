@@ -9,8 +9,10 @@ import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.media.MediaMetadataRetriever
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Environment
@@ -52,15 +54,18 @@ class AirDropManager(
     private val onOutboundProgress: (TransferProgress?) -> Unit,
     private val onInboundProgress: (TransferProgress?) -> Unit,
     private val onFileReceived: (String, String, Long, Uri?, Boolean) -> Unit,
-    private val onFileSent: (String, String, Long, Uri?, Uri?) -> Unit
+    private val onFileSent: (String, String, Long, Uri?, Uri?) -> Unit,
+    private val onChannelChanged: (ActiveChannel, String?, Boolean) -> Unit = { _, _, _ -> }
 ) {
     companion object {
         private const val TAG = "NXLinkAirDrop"
         private const val BLE_CHUNK_BYTES = 16_384
         private const val RFCOMM_CHUNK_BYTES = 32_768
         private const val TCP_CHUNK_BYTES = 245_760
-        private const val TCP_CONNECT_TIMEOUT_MS = 350
-        private const val TCP_PROBE_TIMEOUT_MS = 250
+        private const val TCP_CONNECT_TIMEOUT_MS = 1_800
+        private const val TCP_PROBE_TIMEOUT_MS = 1_200
+        private const val TCP_RACE_TIMEOUT_MS = 2_200L
+        private const val OUTBOUND_INITIAL_TCP_WAIT_MS = 2_500L
         private const val TCP_PROBE_LEN = 16
         private const val DECISION_TIMEOUT_MS = 20_000L
         private const val INBOUND_IDLE_TIMEOUT_MS = 60_000L
@@ -73,13 +78,7 @@ class AirDropManager(
             else -> ""
         }
 
-        fun isTailscaleIpv4(ip: String): Boolean {
-            val parts = ip.split(".")
-            if (parts.size != 4) return false
-            val a = parts[0].toIntOrNull() ?: return false
-            val b = parts[1].toIntOrNull() ?: return false
-            return a == 100 && b in 64..127
-        }
+        fun isTailscaleIpv4(ip: String): Boolean = TransportNegotiation.isTailscaleIpv4(ip)
 
         fun expectedTcpProbe(sessionKey: ByteArray, transferId: String): ByteArray =
             CryptoEngine.authHmac(sessionKey, "TCP:$transferId").copyOf(TCP_PROBE_LEN)
@@ -118,6 +117,8 @@ class AirDropManager(
     private val wakeLockLock = Any()
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var lastObservedApIsolation = false
 
     private data class OutboundFile(
         val descriptor: TransferFileDescriptor,
@@ -232,6 +233,70 @@ class AirDropManager(
                 }
             }
         }
+    }
+
+    fun startNetworkMonitor() {
+        if (networkCallback != null) return
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                lastObservedApIsolation = false
+                reprobeNetworkChannel()
+            }
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                lastObservedApIsolation = false
+                reprobeNetworkChannel()
+            }
+            override fun onLost(network: Network) {
+                lastObservedApIsolation = false
+                reprobeNetworkChannel()
+            }
+        }
+        val req = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+            .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+            .build()
+        runCatching {
+            cm.registerNetworkCallback(req, cb)
+            networkCallback = cb
+        }
+    }
+
+    fun shutdown() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        runCatching { cm?.unregisterNetworkCallback(cb) }
+    }
+
+    fun reprobeNetworkChannel() {
+        val client = clientProvider()
+        if (client == null || client.currentState != BleProximityClient.LinkState.ACTIVE) {
+            onChannelChanged(ActiveChannel.NONE, null, false)
+            return
+        }
+        val snap = collectLocalIpSnapshot()
+        val hasHighSpeed = snap.lanIps.isNotEmpty() || snap.vpnIps.isNotEmpty() || activeWifiNetwork() != null
+        val channel = if (hasHighSpeed && !lastObservedApIsolation) ActiveChannel.WIFI else ActiveChannel.BLE
+        val hint = if (lastObservedApIsolation) "热点可能开启了 AP 隔离" else null
+        onChannelChanged(channel, hint, lastObservedApIsolation)
+    }
+
+    fun collectLocalIpSnapshot(): LocalIpSnapshot {
+        val entries = ArrayList<Pair<String, String>>()
+        runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return LocalIpSnapshot(emptyList(), emptyList())
+            for (iface in ifaces) {
+                if (!iface.isUp || iface.isLoopback) continue
+                for (addr in iface.inetAddresses) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        addr.hostAddress?.let { entries.add(iface.name to it) }
+                    }
+                }
+            }
+        }
+        return TransportNegotiation.classifyInterfaceIps(entries)
     }
 
     fun sendUris(uris: List<Uri>) {
@@ -418,7 +483,7 @@ class AirDropManager(
             if (!decision.accepted) throw IllegalStateException(decision.reason ?: "对方已拒绝")
 
             val initialSock = if (decision.reason == "tcp") {
-                withTimeoutOrNull(1_500L) { pending.initialSocketDeferred.await() }
+                withTimeoutOrNull(OUTBOUND_INITIAL_TCP_WAIT_MS) { pending.initialSocketDeferred.await() }
             } else {
                 pending.initialSocketDeferred.complete(null)
                 null
@@ -434,6 +499,22 @@ class AirDropManager(
                     }
                 } else null
             } else null
+
+            val outboundChannel = when {
+                initialSock != null && initialSock.inetAddress?.isLoopbackAddress == true -> ActiveChannel.USB
+                initialSock != null -> ActiveChannel.WIFI
+                else -> ActiveChannel.BLE
+            }
+            val outboundApIsolated = initialSock == null &&
+                lanIps.isNotEmpty() &&
+                (TransportNegotiation.detectLikelyApIsolation(lanIps, client.peerLanIps, tcpSucceeded = false) ||
+                    lanIps.any { TransportNegotiation.isIphoneHotspotSubnet(it) })
+            lastObservedApIsolation = outboundApIsolated
+            onChannelChanged(
+                outboundChannel,
+                if (outboundApIsolated) "热点可能开启了 AP 隔离" else null,
+                outboundApIsolated
+            )
 
             val startedAt = SystemClock.elapsedRealtime()
             val totalBytes = stagedFiles.sumOf { it.descriptor.sizeBytes }.coerceAtLeast(1L)
@@ -853,10 +934,22 @@ class AirDropManager(
             if (!canProbe) return@launch
             val client = clientProvider() ?: run { synchronized(session) { session.probingUpgrade = false }; return@launch }
             val key = client.activeSessionKey() ?: run { synchronized(session) { session.probingUpgrade = false }; return@launch }
-            val candidates = upgrade.lanIps.map { it to (if (it == "127.0.0.1") null else activeWifiNetwork()) }
-            val result = raceVerifiedTcpConnect(candidates, upgrade.tcpPort, key, upgrade.transferId)
+            val wifiNet = activeWifiNetwork()
+            val localSnap = collectLocalIpSnapshot()
+            val candidates = TransportNegotiation.rankTcpCandidates(
+                peerLanIps = upgrade.lanIps,
+                peerVpnIps = upgrade.vpnIps.orEmpty(),
+                localLanIps = localSnap.lanIps,
+                hasWifiNetwork = wifiNet != null
+            )
+            val result = raceVerifiedTcpConnect(candidates, wifiNet, upgrade.tcpPort, key, upgrade.transferId)
             if (result == null) {
                 synchronized(session) { session.probingUpgrade = false }
+                val apIsolated = TransportNegotiation.detectLikelyApIsolation(localSnap.lanIps, upgrade.lanIps, tcpSucceeded = false)
+                if (apIsolated) {
+                    lastObservedApIsolation = true
+                    onChannelChanged(ActiveChannel.BLE, "热点可能开启了 AP 隔离", true)
+                }
                 return@launch
             }
             val offsets = synchronized(session) {
@@ -865,10 +958,12 @@ class AirDropManager(
                     return@launch
                 }
                 session.tcpSocket = result.second
-                session.transport = if (result.first == "127.0.0.1") "USB 高速（已热切换）" else "Wi-Fi 高速（已热切换）"
+                session.transport = if (result.first.isLoopback) "USB 高速（已热切换）" else "Wi-Fi 高速（已热切换）"
                 session.speedMeter.reset(SystemClock.elapsedRealtime(), session.receivedBytes)
                 session.contiguousOffsetsLocked()
             }
+            lastObservedApIsolation = false
+            onChannelChanged(if (result.first.isLoopback) ActiveChannel.USB else ActiveChannel.WIFI, null, false)
             val ackMsg = TransferUpgradeMessage(upgrade.transferId, upgrade.tcpPort, emptyList(), ack = true, ackedOffsets = offsets, upgradeEpoch = upgrade.upgradeEpoch)
             sendFrameOverInboundTcp(session, FrameType.TRANSFER_UPGRADE, ackMsg.toJsonBytes(), key)
             client.sendTransferUpgrade(ackMsg)
@@ -948,14 +1043,21 @@ class AirDropManager(
             val tempDir = File(context.cacheDir, "airdrop_in/${offer.transferId}").apply { mkdirs() }
 
             val wifiNet = activeWifiNetwork()
-            val candidates = ArrayList<Pair<String, Network?>>()
-            if (offer.lanIps.contains("127.0.0.1")) candidates.add("127.0.0.1" to null)
-            if (wifiNet != null) offer.lanIps.filter { it != "127.0.0.1" }.forEach { candidates.add(it to wifiNet) }
-            offer.vpnIps.filter { isTailscaleIpv4(it) }.forEach { candidates.add(it to null) }
+            val localSnap = collectLocalIpSnapshot()
+            val candidates = TransportNegotiation.rankTcpCandidates(
+                peerLanIps = offer.lanIps,
+                peerVpnIps = offer.vpnIps,
+                localLanIps = localSnap.lanIps,
+                hasWifiNetwork = wifiNet != null
+            )
 
             val tcpResult = if (offer.tcpPort > 0 && candidates.isNotEmpty()) {
-                raceVerifiedTcpConnect(candidates, offer.tcpPort, key, offer.transferId)
+                raceVerifiedTcpConnect(candidates, wifiNet, offer.tcpPort, key, offer.transferId)
             } else null
+
+            val apIsolated = offer.tcpPort > 0 &&
+                TransportNegotiation.detectLikelyApIsolation(localSnap.lanIps, offer.lanIps, tcpResult != null)
+            lastObservedApIsolation = apIsolated
 
             val rfcommSock = if (tcpResult == null) {
                 val addr = offer.btClassicAddr ?: client.peerBtClassicAddr
@@ -966,11 +1068,17 @@ class AirDropManager(
             } else null
 
             val transport = when {
-                tcpResult != null && tcpResult.first == "127.0.0.1" -> "USB 高速"
+                tcpResult != null && tcpResult.first.isLoopback -> "USB 高速"
                 tcpResult != null -> "Wi-Fi 高速"
                 rfcommSock != null -> "经典蓝牙高速"
                 else -> "蓝牙直连"
             }
+            val activeChannel = when {
+                tcpResult != null && tcpResult.first.isLoopback -> ActiveChannel.USB
+                tcpResult != null -> ActiveChannel.WIFI
+                else -> ActiveChannel.BLE
+            }
+            onChannelChanged(activeChannel, if (apIsolated) "热点可能开启了 AP 隔离" else null, apIsolated)
             val session = InboundSession(offer, transport, tempDir)
             session.tcpSocket = tcpResult?.second
             session.rfcommSocket = rfcommSock
@@ -1002,35 +1110,45 @@ class AirDropManager(
         val device = runCatching { adapter.getRemoteDevice(macAddr) }.getOrNull() ?: return@withContext null
         val probe = expectedTcpProbe(sessionKey, transferId)
 
-        withTimeoutOrNull(3_200L) {
-            val attempts = listOf(
-                { device.createInsecureRfcommSocketToServiceRecord(NXLinkProtocol.RFCOMM_UUID) },
-                {
-                    val m = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
-                    m.invoke(device, channel) as BluetoothSocket
-                }
-            )
-            for (factory in attempts) {
-                val sock = runCatching { factory() }.getOrNull() ?: continue
-                val verified = runCatching {
-                    sock.connect()
-                    val out = sock.outputStream
-                    out.write(probe)
-                    out.flush()
-                    val reply = ByteArray(TCP_PROBE_LEN)
-                    if (readExact(sock.inputStream, reply) == TCP_PROBE_LEN && CryptoEngine.constantTimeEquals(probe, reply)) {
-                        sock
-                    } else {
-                        runCatching { sock.close() }; null
+        var currentSock: BluetoothSocket? = null
+        try {
+            runCatching { if (adapter.isDiscovering) adapter.cancelDiscovery() }
+            withTimeoutOrNull(3_200L) {
+                val attempts = listOf(
+                    { device.createInsecureRfcommSocketToServiceRecord(NXLinkProtocol.RFCOMM_UUID) },
+                    {
+                        val m = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
+                        m.invoke(device, channel) as BluetoothSocket
                     }
-                }.getOrNull()
-                if (verified != null) {
-                    Log.i(TAG, "经典蓝牙 RFCOMM 连接成功 addr=$macAddr ch=$channel transfer=$transferId")
-                    return@withTimeoutOrNull verified
+                )
+                for (factory in attempts) {
+                    val sock = runCatching { factory() }.getOrNull() ?: continue
+                    currentSock = sock
+                    val verified = runCatching {
+                        sock.connect()
+                        val out = sock.outputStream
+                        out.write(probe)
+                        out.flush()
+                        val reply = ByteArray(TCP_PROBE_LEN)
+                        if (readExact(sock.inputStream, reply) == TCP_PROBE_LEN && CryptoEngine.constantTimeEquals(probe, reply)) {
+                            sock
+                        } else {
+                            runCatching { sock.close() }; null
+                        }
+                    }.getOrNull()
+                    if (verified != null) {
+                        currentSock = null
+                        Log.i(TAG, "经典蓝牙 RFCOMM 连接成功 addr=$macAddr ch=$channel transfer=$transferId")
+                        return@withTimeoutOrNull verified
+                    }
+                    runCatching { sock.close() }
+                    currentSock = null
                 }
-                runCatching { sock.close() }
+                null
             }
-            null
+        } finally {
+            currentSock?.let { runCatching { it.close() } }
+            currentSock = null
         }
     }
 
@@ -1063,47 +1181,59 @@ class AirDropManager(
     }
 
     private suspend fun raceVerifiedTcpConnect(
-        candidates: List<Pair<String, Network?>>,
+        candidates: List<TcpProbeCandidate>,
+        wifiNetwork: Network?,
         port: Int,
         sessionKey: ByteArray,
         transferId: String
-    ): Pair<String, Socket>? = withContext(Dispatchers.IO) {
+    ): Pair<TcpProbeCandidate, Socket>? = withContext(Dispatchers.IO) {
         val probe = expectedTcpProbe(sessionKey, transferId)
-        val hasUsb = candidates.any { it.first == "127.0.0.1" }
-        val winner = CompletableDeferred<Pair<String, Socket>?>()
-        val remaining = AtomicInteger(candidates.size)
+        TransportNegotiation.raceCandidates(
+            candidates = candidates,
+            overallTimeoutMs = TCP_RACE_TIMEOUT_MS,
+            loopbackHeadStartMs = 60L,
+            probe = { candidate ->
+                val net = if (candidate.preferWifiNetwork) wifiNetwork else null
+                connectAndVerifyTcp(candidate.ip, port, net, probe)
+                    ?: if (net != null && !candidate.isLoopback) connectAndVerifyTcp(candidate.ip, port, null, probe) else null
+            },
+            cleanup = { sock -> runCatching { sock.close() } }
+        )
+    }
 
-        val jobs = candidates.map { (ip, net) ->
-            async {
-                if (hasUsb && ip != "127.0.0.1") delay(80L)
-                val verifiedSock = runCatching {
-                    val sock = Socket()
-                    net?.bindSocket(sock)
-                    sock.tcpNoDelay = true
-                    sock.receiveBufferSize = 512 * 1024
-                    sock.connect(InetSocketAddress(ip, port), TCP_CONNECT_TIMEOUT_MS)
-                    sock.soTimeout = TCP_PROBE_TIMEOUT_MS
-                    sock.getOutputStream().write(probe)
-                    sock.getOutputStream().flush()
-                    val reply = ByteArray(TCP_PROBE_LEN)
-                    if (readExact(sock.getInputStream(), reply) == TCP_PROBE_LEN && CryptoEngine.constantTimeEquals(probe, reply)) {
-                        sock.soTimeout = 0
-                        sock
-                    } else {
-                        runCatching { sock.close() }; null
-                    }
-                }.getOrNull()
-
-                if (verifiedSock != null) {
-                    if (!winner.complete(ip to verifiedSock)) runCatching { verifiedSock.close() }
-                } else if (remaining.decrementAndGet() == 0) {
-                    winner.complete(null)
-                }
-            }
+    private suspend fun connectAndVerifyTcp(
+        ip: String,
+        port: Int,
+        network: Network?,
+        probe: ByteArray
+    ): Socket? {
+        val sock = Socket()
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { sock.close() }
         }
-        val result = withTimeoutOrNull((TCP_CONNECT_TIMEOUT_MS + TCP_PROBE_TIMEOUT_MS + 150).toLong()) { winner.await() }
-        jobs.forEach { it.cancel() }
-        result
+        return try {
+            network?.bindSocket(sock)
+            sock.tcpNoDelay = true
+            sock.receiveBufferSize = 512 * 1024
+            sock.connect(InetSocketAddress(ip, port), TCP_CONNECT_TIMEOUT_MS)
+            sock.soTimeout = TCP_PROBE_TIMEOUT_MS
+            sock.getOutputStream().write(probe)
+            sock.getOutputStream().flush()
+            val reply = ByteArray(TCP_PROBE_LEN)
+            if (readExact(sock.getInputStream(), reply) == TCP_PROBE_LEN && CryptoEngine.constantTimeEquals(probe, reply)) {
+                sock.soTimeout = 0
+                cancelHandle?.dispose()
+                sock
+            } else {
+                cancelHandle?.dispose()
+                runCatching { sock.close() }
+                null
+            }
+        } catch (_: Exception) {
+            cancelHandle?.dispose()
+            runCatching { sock.close() }
+            null
+        }
     }
 
     private suspend fun sendFrameOverInboundTcp(session: InboundSession, type: FrameType, plaintext: ByteArray, key: ByteArray) {
@@ -1362,26 +1492,8 @@ class AirDropManager(
     }
 
     private fun collectLocalIps(): Pair<List<String>, List<String>> {
-        val lan = ArrayList<String>()
-        val vpn = ArrayList<String>()
-        val hasWifi = activeWifiNetwork() != null
-        runCatching {
-            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return lan to vpn
-            for (iface in ifaces) {
-                if (!iface.isUp || iface.isLoopback) continue
-                val n = iface.name.lowercase()
-                for (addr in iface.inetAddresses) {
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        val host = addr.hostAddress ?: continue
-                        when {
-                            hasWifi && (n.startsWith("wlan") || n.startsWith("eth") || n.startsWith("ap")) -> lan.add(host)
-                            isTailscaleIpv4(host) -> vpn.add(host)
-                        }
-                    }
-                }
-            }
-        }
-        return lan to vpn
+        val snap = collectLocalIpSnapshot()
+        return snap.lanIps to snap.vpnIps
     }
 
     private fun saveToMediaStore(source: File, fileName: String, mimeType: String): Uri? {

@@ -1,5 +1,8 @@
 package com.nxlink.app
 
+import com.nxlink.app.notification.NotificationDedupCache
+import com.nxlink.app.notification.NotificationPolicy
+import com.nxlink.app.notification.OtpExtractor
 import com.nxlink.app.protocol.ClipInlineMessage
 import com.nxlink.app.protocol.CryptoEngine
 import com.nxlink.app.protocol.FrameCodec
@@ -8,9 +11,12 @@ import com.nxlink.app.protocol.FrameType
 import com.nxlink.app.protocol.HelloAuthMessage
 import com.nxlink.app.protocol.NXLinkProtocol
 import com.nxlink.app.protocol.NXProtocolException
+import com.nxlink.app.protocol.NotificationSyncMessage
 import com.nxlink.app.protocol.StreamChunkCodec
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -243,5 +249,106 @@ class ProtocolParityTest {
 
         val v1Key = CryptoEngine.deriveSessionKey(master, macNonce, androidNonce)
         assertTrue(!CryptoEngine.constantTimeEquals(keyA, v1Key))
+    }
+
+    @Test
+    fun pin6DerivationAndFingerprintsMatchIndependentVector() {
+        val expectedHex = "acdf26ef220194a1bfe6d48d9361bd8f2314d02d2f0e284e93020e5baed38654"
+        val expectedB64 = "rN8m7yIBlKG/5tSNk2G9jyMU0C0vDihOkwIOW67ThlQ="
+
+        val mk = CryptoEngine.deriveMasterKeyFromPin6("123456")!!
+        assertEquals(expectedHex, mk.hex())
+        assertEquals(expectedB64, CryptoEngine.base64(mk))
+        assertEquals(expectedB64, CryptoEngine.deriveMasterKeyBase64FromPin6("123 456"))
+        assertEquals(expectedB64, CryptoEngine.deriveMasterKeyBase64FromPin6("123-456"))
+        assertEquals(expectedB64, CryptoEngine.extractPairingKey(" 123 - 456 "))
+        assertEquals(expectedB64, CryptoEngine.extractPairingKey("nxlink://pair?pin=123456"))
+        assertEquals(expectedB64, CryptoEngine.extractPairingKey("nxlink://pair?p=123-456"))
+
+        assertNull(CryptoEngine.deriveMasterKeyFromPin6("12345"))
+        assertNull(CryptoEngine.deriveMasterKeyFromPin6("1234567"))
+        assertNull(CryptoEngine.deriveMasterKeyFromPin6("12345a"))
+        assertNull(CryptoEngine.deriveMasterKeyFromPin6(""))
+
+        val pairFp = CryptoEngine.pairFingerprint(mk)
+        assertEquals("082 897", pairFp.digits)
+        assertEquals("D645-F0D3", pairFp.shortTag)
+        assertEquals("082 897 · D645-F0D3", pairFp.formatted)
+        assertEquals(pairFp, CryptoEngine.pairFingerprintFromBase64(expectedB64))
+
+        assertEquals("184 468", CryptoEngine.sessionFingerprint(mk))
+    }
+
+    @Test
+    fun notificationSyncFrameRoundTripAndEncryption() {
+        assertEquals(0x0A.toByte(), FrameType.NOTIFICATION_SYNC.code)
+        assertTrue(FrameType.NOTIFICATION_SYNC.isEncrypted)
+
+        val sessionKey = CryptoEngine.deriveMasterKeyFromPin6("123456")!!
+        val otpMsg = NotificationSyncMessage(
+            id = "notif-1",
+            packageName = "com.android.mms",
+            appName = "短信",
+            title = "验证码",
+            body = "【支付宝】您的验证码是 849201，5分钟内有效",
+            otpCode = "849201",
+            timestampMs = 1733660000000L,
+            isOtp = true
+        )
+        val rawJson = String(otpMsg.toJsonBytes(), Charsets.UTF_8)
+        assertTrue(rawJson.contains("\"otpCode\":\"849201\""))
+        assertTrue(rawJson.contains("\"isOtp\":true"))
+        assertTrue(rawJson.contains("\"timestampMs\":1733660000000"))
+
+        val sealed = CryptoEngine.sealFrame(FrameType.NOTIFICATION_SYNC, otpMsg.toJsonBytes(), sessionKey)
+        val decodedFrame = FrameDecoder().append(sealed).single()
+        assertEquals(FrameType.NOTIFICATION_SYNC, decodedFrame.type)
+        val plain = CryptoEngine.openFrame(decodedFrame, sessionKey)
+        assertEquals(otpMsg, NotificationSyncMessage.parse(plain))
+
+        val plainMsg = otpMsg.copy(id = "notif-2", otpCode = null, isOtp = false)
+        val nullJson = String(plainMsg.toJsonBytes(), Charsets.UTF_8)
+        assertTrue(nullJson.contains("\"otpCode\":null"))
+        assertEquals(plainMsg, NotificationSyncMessage.parse(plainMsg.toJsonBytes()))
+    }
+
+    @Test
+    fun otpExtractorHandlesChineseEnglishAndRejectsNoise() {
+        assertEquals("849201", OtpExtractor.extract("短信", "【支付宝】您的验证码是 849201，5分钟内有效"))
+        assertEquals("639182", OtpExtractor.extract("微信", "【微信】校验码：639182（请勿泄露）"))
+        assertEquals("492018", OtpExtractor.extract("银行", "您的动态码为492018，用于登录"))
+        assertEquals("849201", OtpExtractor.extract("短信", "849201 是您的登录验证码"))
+        assertEquals("5521", OtpExtractor.extract("验证码", "5521"))
+        assertEquals("482910", OtpExtractor.extract("GitHub", "Your verification code is 482910"))
+        assertEquals("739204", OtpExtractor.extract("Auth", "Use OTP: 739204 to sign in. Do not share."))
+        assertEquals("582910", OtpExtractor.extract("Google", "G-582910 is your Google verification code."))
+        assertEquals("9012", OtpExtractor.extract("Bank", "Your PIN is 9012"))
+        assertEquals("A7B9C2", OtpExtractor.extract("Security", "安全码：A7B9C2，请勿告知他人"))
+        assertEquals("7K2M9P", OtpExtractor.extract("Login", "Security code: 7K2M9P"))
+
+        assertNull(OtpExtractor.extract("客服", "客服电话 400-800-1234，欢迎致电"))
+        assertNull(OtpExtractor.extract("通知", "您的订单 2026-12-08 已发货，手机号 13812345678"))
+        assertNull(OtpExtractor.extract("短信", "验证码：请拨打 13800138000 咨询"))
+        assertNull(OtpExtractor.extract("短信", "验证码有效期至2026年12月08日 14:30"))
+        assertNull(OtpExtractor.extract("Auth", "Your verification code has expired, please request again"))
+        assertNull(OtpExtractor.extract("银行", "消费 1280 元，余额 54321 元"))
+    }
+
+    @Test
+    fun notificationDedupAndPolicyRestraint() {
+        var now = 1_000L
+        val dedup = NotificationDedupCache(windowMs = 10_000L, clock = { now })
+        assertFalse(dedup.isDuplicate("com.android.mms|验证码|849201"))
+        now = 5_000L
+        assertTrue(dedup.isDuplicate("com.android.mms|验证码|849201"))
+        now = 12_000L
+        assertFalse(dedup.isDuplicate("com.android.mms|验证码|849201"))
+
+        assertFalse(NotificationPolicy.shouldForward("com.nxlink.app", "com.nxlink.app", false, false, "123456", emptySet()))
+        assertFalse(NotificationPolicy.shouldForward("com.android.mms", "com.nxlink.app", true, false, "123456", emptySet()))
+        assertFalse(NotificationPolicy.shouldForward("com.android.mms", "com.nxlink.app", false, true, "123456", emptySet()))
+        assertTrue(NotificationPolicy.shouldForward("com.android.mms", "com.nxlink.app", false, false, "123456", emptySet()))
+        assertFalse(NotificationPolicy.shouldForward("com.chat.app", "com.nxlink.app", false, false, null, emptySet()))
+        assertTrue(NotificationPolicy.shouldForward("com.chat.app", "com.nxlink.app", false, false, null, setOf("com.chat.app")))
     }
 }

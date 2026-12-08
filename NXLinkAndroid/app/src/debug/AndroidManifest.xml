@@ -1,5 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 仅 debug 构建生效：给自动化联调留一个写剪贴板的入口，release 包不含这些组件。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <application>
@@ -9,6 +8,14 @@
             <intent-filter>
                 <action android:name="com.nxlink.app.DEBUG_SET_CLIP" />
                 <action android:name="com.nxlink.app.DEBUG_GET_CLIP" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".debug.DebugNotificationReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.nxlink.app.DEBUG_SIMULATE_NOTIFICATION" />
             </intent-filter>
         </receiver>
     </application>

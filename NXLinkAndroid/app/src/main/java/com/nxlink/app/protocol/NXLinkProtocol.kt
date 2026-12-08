@@ -20,6 +20,10 @@ object NXLinkProtocol {
     const val AEAD_OVERHEAD = 28
     const val SESSION_INFO = "NXLink-v1-SessionKey"
     const val SESSION_INFO_PFS = "NXLink-v2-PFS-SessionKey"
+    const val PIN6_SALT = "NXLink-PIN6-Salt-v1"
+    const val PIN6_INFO = "NXLink-PIN6-MasterKey-v1"
+    const val PAIR_FINGERPRINT_PREFIX = "NXLink-Fingerprint-v1:"
+    const val SESSION_FINGERPRINT_PREFIX = "NXLink-SessionFP-v1:"
     const val X25519_KEY_BYTES = 32
     const val AUTH_PREFIX = "AUTH:"
     const val SERVICE_UUID_STRING = "7E400001-B5A3-F393-E0A9-E50E24DCCA9E"
@@ -59,7 +63,8 @@ enum class FrameType(val code: Byte) {
     STREAM_ACK(0x06),
     PING_PONG(0x07),
     TRANSFER_UPGRADE(0x08),
-    TRANSFER_CANCEL(0x09);
+    TRANSFER_CANCEL(0x09),
+    NOTIFICATION_SYNC(0x0A);
 
     val isEncrypted: Boolean get() = this != HELLO_AUTH
     companion object {
@@ -139,7 +144,9 @@ data class HelloAuthMessage(
     val ephemeralPubB64: String? = null,
     val deviceModel: String? = null,
     val btClassicAddr: String? = null,
-    val rfcommChannel: Int? = null
+    val rfcommChannel: Int? = null,
+    val lanIps: List<String>? = null,
+    val vpnIps: List<String>? = null
 ) {
     fun toJsonBytes(): ByteArray = JSONObject().apply {
         put("step", step); put("role", role); put("deviceId", deviceId); put("deviceName", deviceName)
@@ -148,11 +155,15 @@ data class HelloAuthMessage(
         if (deviceModel != null) put("deviceModel", deviceModel)
         if (btClassicAddr != null) put("btClassicAddr", btClassicAddr)
         if (rfcommChannel != null) put("rfcommChannel", rfcommChannel)
+        if (!lanIps.isNullOrEmpty()) put("lanIps", JSONArray(lanIps))
+        if (!vpnIps.isNullOrEmpty()) put("vpnIps", JSONArray(vpnIps))
     }.toString().toByteArray(Charsets.UTF_8)
 
     companion object {
         fun parse(bytes: ByteArray): HelloAuthMessage = JSONObject(String(bytes, Charsets.UTF_8)).run {
             val ch = if (has("rfcommChannel") && !isNull("rfcommChannel")) optInt("rfcommChannel") else null
+            val lans = optJSONArray("lanIps")?.toStringList()?.takeIf { it.isNotEmpty() }
+            val vpns = optJSONArray("vpnIps")?.toStringList()?.takeIf { it.isNotEmpty() }
             HelloAuthMessage(
                 getInt("step"),
                 optString("role", "android"),
@@ -163,7 +174,9 @@ data class HelloAuthMessage(
                 optNullableString("ephemeralPubB64"),
                 optNullableString("deviceModel"),
                 optNullableString("btClassicAddr"),
-                ch
+                ch,
+                lans,
+                vpns
             )
         }
     }
@@ -269,18 +282,58 @@ data class TransferUpgradeMessage(
     val lanIps: List<String>,
     val ack: Boolean,
     val ackedOffsets: List<Long>? = null,
-    val upgradeEpoch: Int? = null
+    val upgradeEpoch: Int? = null,
+    val vpnIps: List<String>? = null
 ) {
     fun toJsonBytes(): ByteArray = JSONObject().apply {
         put("transferId", transferId); put("tcpPort", tcpPort); put("lanIps", JSONArray(lanIps)); put("ack", ack)
         if (ackedOffsets != null) put("ackedOffsets", JSONArray(ackedOffsets))
         if (upgradeEpoch != null) put("upgradeEpoch", upgradeEpoch)
+        if (!vpnIps.isNullOrEmpty()) put("vpnIps", JSONArray(vpnIps))
     }.toString().toByteArray(Charsets.UTF_8)
     companion object {
         fun parse(bytes: ByteArray): TransferUpgradeMessage = JSONObject(String(bytes, Charsets.UTF_8)).run {
             val offsets = optJSONArray("ackedOffsets")?.let { arr -> (0 until arr.length()).map { arr.optLong(it, 0L) } }
             val epoch = if (has("upgradeEpoch") && !isNull("upgradeEpoch")) optInt("upgradeEpoch") else null
-            TransferUpgradeMessage(getString("transferId"), optInt("tcpPort", 0), optJSONArray("lanIps").toStringList(), optBoolean("ack", false), offsets, epoch)
+            val vpns = optJSONArray("vpnIps")?.toStringList()?.takeIf { it.isNotEmpty() }
+            TransferUpgradeMessage(getString("transferId"), optInt("tcpPort", 0), optJSONArray("lanIps").toStringList(), optBoolean("ack", false), offsets, epoch, vpns)
+        }
+    }
+}
+
+data class NotificationSyncMessage(
+    val id: String,
+    val packageName: String,
+    val appName: String,
+    val title: String,
+    val body: String,
+    val otpCode: String?,
+    val timestampMs: Long,
+    val isOtp: Boolean
+) {
+    fun toJsonBytes(): ByteArray = JSONObject().apply {
+        put("id", id)
+        put("packageName", packageName)
+        put("appName", appName)
+        put("title", title)
+        put("body", body)
+        put("otpCode", otpCode ?: JSONObject.NULL)
+        put("timestampMs", timestampMs)
+        put("isOtp", isOtp)
+    }.toString().toByteArray(Charsets.UTF_8)
+
+    companion object {
+        fun parse(bytes: ByteArray): NotificationSyncMessage = JSONObject(String(bytes, Charsets.UTF_8)).run {
+            NotificationSyncMessage(
+                getString("id"),
+                optString("packageName", ""),
+                optString("appName", ""),
+                optString("title", ""),
+                optString("body", ""),
+                optNullableString("otpCode"),
+                optLong("timestampMs", 0L),
+                optBoolean("isOtp", false)
+            )
         }
     }
 }

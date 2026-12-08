@@ -9,6 +9,7 @@ import java.security.SecureRandom
 import java.security.spec.NamedParameterSpec
 import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
+import java.util.Locale
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
@@ -246,6 +247,81 @@ object CryptoEngine {
     }
 
 
+    data class SecurityFingerprint(val digits: String, val shortTag: String) {
+        val formatted: String get() = "$digits · $shortTag"
+    }
+
+    private val PIN6_STRIP_REGEX = Regex("[\\s\\-]+")
+    private val PIN6_EXACT_REGEX = Regex("^\\d{6}$")
+
+    fun normalizePin6(raw: String): String? {
+        val stripped = raw.replace(PIN6_STRIP_REGEX, "")
+        return if (PIN6_EXACT_REGEX.matches(stripped)) stripped else null
+    }
+
+    fun deriveMasterKeyFromPin6(pin: String): ByteArray? {
+        val clean = normalizePin6(pin) ?: return null
+        val prk = hkdfExtract(
+            salt = NXLinkProtocol.PIN6_SALT.toByteArray(Charsets.UTF_8),
+            ikm = clean.toByteArray(Charsets.UTF_8)
+        )
+        return hkdfExpand(
+            prk = prk,
+            info = NXLinkProtocol.PIN6_INFO.toByteArray(Charsets.UTF_8),
+            length = NXLinkProtocol.MASTER_KEY_BYTES
+        )
+    }
+
+    fun deriveMasterKeyBase64FromPin6(pin: String): String? =
+        deriveMasterKeyFromPin6(pin)?.let { base64(it) }
+
+    fun pairFingerprint(masterKey: ByteArray): SecurityFingerprint {
+        require(masterKey.size == NXLinkProtocol.MASTER_KEY_BYTES) {
+            "masterKey 必须是 32 字节，实际 ${masterKey.size}"
+        }
+        val prefix = NXLinkProtocol.PAIR_FINGERPRINT_PREFIX.toByteArray(Charsets.UTF_8)
+        val input = ByteArray(prefix.size + masterKey.size)
+        System.arraycopy(prefix, 0, input, 0, prefix.size)
+        System.arraycopy(masterKey, 0, input, prefix.size, masterKey.size)
+        val digest = sha256(input)
+        val digits = formatSixDigitsFromDigest(digest)
+        val tag = String.format(
+            Locale.US,
+            "%02X%02X-%02X%02X",
+            digest[4].toInt() and 0xFF,
+            digest[5].toInt() and 0xFF,
+            digest[6].toInt() and 0xFF,
+            digest[7].toInt() and 0xFF
+        )
+        return SecurityFingerprint(digits, tag)
+    }
+
+    fun pairFingerprintFromBase64(base64Text: String): SecurityFingerprint? {
+        val bytes = fromBase64(base64Text) ?: return null
+        if (bytes.size != NXLinkProtocol.MASTER_KEY_BYTES) return null
+        return pairFingerprint(bytes)
+    }
+
+    fun sessionFingerprint(sessionKey: ByteArray): String {
+        require(sessionKey.size == NXLinkProtocol.SESSION_KEY_BYTES) {
+            "sessionKey 必须是 32 字节，实际 ${sessionKey.size}"
+        }
+        val prefix = NXLinkProtocol.SESSION_FINGERPRINT_PREFIX.toByteArray(Charsets.UTF_8)
+        val input = ByteArray(prefix.size + sessionKey.size)
+        System.arraycopy(prefix, 0, input, 0, prefix.size)
+        System.arraycopy(sessionKey, 0, input, prefix.size, sessionKey.size)
+        return formatSixDigitsFromDigest(sha256(input))
+    }
+
+    private fun formatSixDigitsFromDigest(digest: ByteArray): String {
+        val u32 = ((digest[0].toLong() and 0xFFL) shl 24) or
+            ((digest[1].toLong() and 0xFFL) shl 16) or
+            ((digest[2].toLong() and 0xFFL) shl 8) or
+            (digest[3].toLong() and 0xFFL)
+        val mod = (u32 % 1_000_000L).toInt()
+        return String.format(Locale.US, "%03d %03d", mod / 1000, mod % 1000)
+    }
+
     fun base64(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
 
     fun fromBase64(text: String): ByteArray? = runCatching {
@@ -259,14 +335,21 @@ object CryptoEngine {
 
     fun extractPairingKey(raw: String): String? {
         val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
         if (isMasterKeyValid(trimmed)) return trimmed
+        deriveMasterKeyBase64FromPin6(trimmed)?.let { return it }
         if (trimmed.startsWith("nxlink://pair", ignoreCase = true)) {
             val query = trimmed.substringAfter('?', "")
             for (part in query.split('&')) {
                 val eq = part.indexOf('=')
-                if (eq > 0 && part.substring(0, eq) == "k") {
-                    val decoded = runCatching { java.net.URLDecoder.decode(part.substring(eq + 1), "UTF-8") }.getOrNull()?.trim()
-                    if (decoded != null && isMasterKeyValid(decoded)) return decoded
+                if (eq <= 0) continue
+                val keyName = part.substring(0, eq)
+                val decoded = runCatching {
+                    java.net.URLDecoder.decode(part.substring(eq + 1), "UTF-8")
+                }.getOrNull()?.trim() ?: continue
+                if (keyName == "k" && isMasterKeyValid(decoded)) return decoded
+                if (keyName == "pin" || keyName == "p") {
+                    deriveMasterKeyBase64FromPin6(decoded)?.let { return it }
                 }
             }
         }

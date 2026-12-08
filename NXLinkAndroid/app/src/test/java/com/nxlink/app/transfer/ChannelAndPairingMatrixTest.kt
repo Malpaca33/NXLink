@@ -1,6 +1,8 @@
 package com.nxlink.app.transfer
 
 import com.nxlink.app.protocol.*
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -194,5 +196,120 @@ class ChannelAndPairingMatrixTest {
         assertEquals("secret.txt", NXLinkProtocol.sanitizeFileName("../../etc/secret.txt", 0))
         assertEquals("file_3", NXLinkProtocol.sanitizeFileName("...", 3))
         assertEquals("photo.jpg", NXLinkProtocol.sanitizeFileName("photo.jpg", 1))
+    }
+
+    @Test
+    fun interfaceClassifierIncludesHotspotAndFiltersCellularAndProxy() {
+        val snap = TransportNegotiation.classifyInterfaceIps(
+            listOf(
+                "rmnet_data0" to "10.88.1.2",
+                "tun1" to "198.18.0.1",
+                "wlan1" to "169.254.1.5",
+                "ap0" to "192.168.43.1",
+                "wlan0" to "172.20.10.3",
+                "tun0" to "100.100.10.2",
+                "eth0" to "10.0.0.5"
+            )
+        )
+        assertEquals(listOf("192.168.43.1", "172.20.10.3", "10.0.0.5"), snap.lanIps)
+        assertEquals(listOf("100.100.10.2"), snap.vpnIps)
+    }
+
+    @Test
+    fun candidateRankingPrioritizesUsbThenSameSubnetThenOtherLanThenVpn() {
+        val ranked = TransportNegotiation.rankTcpCandidates(
+            peerLanIps = listOf("192.168.1.50", "172.20.10.2", "127.0.0.1", "198.18.0.2"),
+            peerVpnIps = listOf("100.64.1.9", "198.18.0.3"),
+            localLanIps = listOf("172.20.10.3"),
+            hasWifiNetwork = true
+        )
+        assertEquals(
+            listOf("127.0.0.1", "172.20.10.2", "192.168.1.50", "100.64.1.9"),
+            ranked.map { it.ip }
+        )
+        assertTrue(ranked[0].isLoopback)
+        assertTrue(ranked[1].sameSubnet)
+        assertTrue(ranked[1].preferWifiNetwork)
+        assertFalse(ranked[2].sameSubnet)
+        assertTrue(ranked[3].isVpn)
+        assertFalse(ranked[3].preferWifiNetwork)
+
+        val legacyMixed = TransportNegotiation.rankTcpCandidates(
+            peerLanIps = listOf("100.88.2.9", "172.20.10.2", "192.168.1.50"),
+            peerVpnIps = listOf("100.88.2.9", "100.64.1.9"),
+            localLanIps = listOf("172.20.10.3"),
+            hasWifiNetwork = true
+        )
+        assertEquals(
+            listOf("172.20.10.2", "192.168.1.50", "100.88.2.9", "100.64.1.9"),
+            legacyMixed.map { it.ip }
+        )
+        assertTrue(legacyMixed[2].isVpn)
+        assertFalse(legacyMixed[2].preferWifiNetwork)
+        assertTrue(legacyMixed[3].isVpn)
+        assertFalse(legacyMixed[3].preferWifiNetwork)
+    }
+
+    @Test
+    fun apIsolationDetectionMatchesIphoneHotspotFailureOnly() {
+        assertTrue(
+            TransportNegotiation.detectLikelyApIsolation(
+                localLanIps = listOf("172.20.10.3"),
+                peerLanIps = listOf("127.0.0.1", "172.20.10.2"),
+                tcpSucceeded = false
+            )
+        )
+        assertFalse(
+            TransportNegotiation.detectLikelyApIsolation(
+                localLanIps = listOf("172.20.10.3"),
+                peerLanIps = listOf("172.20.10.2"),
+                tcpSucceeded = true
+            )
+        )
+        assertFalse(
+            TransportNegotiation.detectLikelyApIsolation(
+                localLanIps = listOf("192.168.1.5"),
+                peerLanIps = listOf("10.0.0.2"),
+                tcpSucceeded = false
+            )
+        )
+    }
+
+    @Test
+    fun concurrentRacePicksFastestWorkingCandidateAndCancelsSlowDeadIps() = runBlocking {
+        val candidates = TransportNegotiation.rankTcpCandidates(
+            peerLanIps = listOf("192.168.99.99", "172.20.10.2"),
+            peerVpnIps = listOf("100.64.1.9"),
+            localLanIps = listOf("172.20.10.3"),
+            hasWifiNetwork = true
+        )
+        val start = System.currentTimeMillis()
+        val won = TransportNegotiation.raceCandidates(
+            candidates = candidates,
+            overallTimeoutMs = 1_800L,
+            loopbackHeadStartMs = 0L,
+            probe = { cand ->
+                when (cand.ip) {
+                    "192.168.99.99" -> { delay(1_500L); null }
+                    "172.20.10.2" -> { delay(40L); "OK_HOTSPOT" }
+                    else -> { delay(600L); "OK_VPN" }
+                }
+            },
+            cleanup = {}
+        )
+        val elapsed = System.currentTimeMillis() - start
+        assertNotNull(won)
+        assertEquals("172.20.10.2", won!!.first.ip)
+        assertEquals("OK_HOTSPOT", won.second)
+        assertTrue("并发探测不应被慢 IP 串行阻塞，实际耗时 ${elapsed}ms", elapsed < 500L)
+
+        val fallback = TransportNegotiation.raceCandidates<String>(
+            candidates = candidates,
+            overallTimeoutMs = 300L,
+            loopbackHeadStartMs = 0L,
+            probe = { null },
+            cleanup = {}
+        )
+        assertNull(fallback)
     }
 }
