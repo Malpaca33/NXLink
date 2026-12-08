@@ -1,13 +1,15 @@
-# NXLink · 手机与 Mac 近场同步
+# Laink · 手机与 Mac 近场同步
 
-零云端、端到端加密的 Android ↔ Mac 近场剪贴板、轻量验证码通知与高速文件互传工具。
+> 统一产品品牌为 **Laink**（原 `NXLink / Lainux`）。
+
+零云端、端到端加密的 Android ↔ Mac 近场剪切板、轻量验证码通知与多通道文件互传工具。
 
 ## 当前状态（v3.0）
 
 - **兼容性**：Android 10–16（`minSdk 29`，含 HarmonyOS 2–4.2，4 架构）↔ Apple Silicon Mac（`macOS 13.0+`，M1–M6+）。
-- **核心特性**：6 位纯数字配对码与双端视觉安全指纹、BLE / Wi-Fi 热点并发竞速 / USB ADB SmartSocket 三级分流、`0x0A` 轻量验证码通知直出 macOS 通知中心。
-- **Mac 端**：内置于 **Lainux**（`/Applications/Lainux.app`），提供手机互联面板、访达右键快速投送、原生通知送达与剪贴板历史溯源。
-- **Android 端**：`NXLinkAndroid` 提供免权限剪贴板瞬推 + 可选 Shizuku 后台全自动同步、轻量通知监听与全格式批量隔空投送。
+- **核心特性**：6 位纯数字配对码与双端极简安全码（`安全码 NNN NNN`）、真实双向 TCP 探测通道真相协同（`HelloAuthMessage.tcpPort` + `PingPongMessage`）、BLE / RFCOMM 流水线优化 / Wi-Fi 热点并发竞速 / USB ADB SmartSocket 分流、`0x0A` 轻量验证码通知直出 macOS 通知中心。
+- **Mac 端**：以 **Laink** 品牌呈现（内置于 `/Applications/Lainux.app` 工程），提供默认置顶可拖放的手机互联面板、访达右键快速投送、原生通知送达与剪切板历史溯源。
+- **Android 端**：`NXLinkAndroid`（应用显示名 `Laink`，包名保留 `com.nxlink.app` 平滑升级）提供免权限剪切板瞬推 + 可选 Shizuku 后台全自动同步、轻量通知监听与全格式批量隔空投送。
 
 ## 代码与脚本入口
 
