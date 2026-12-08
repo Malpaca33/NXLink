@@ -392,4 +392,18 @@ class ProtocolParityTest {
         assertFalse(NotificationPolicy.shouldForward("com.chat.app", "com.nxlink.app", false, false, null, emptySet()))
         assertTrue(NotificationPolicy.shouldForward("com.chat.app", "com.nxlink.app", false, false, null, setOf("com.chat.app")))
     }
+
+    @Test
+    fun encryptedTcpProbeParity() {
+        val pinKey = CryptoEngine.deriveMasterKeyFromPin6("123456")!!
+        val fixedChallenge = byteArrayOf(0x4E, 0x58, 0x50, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+        val resp = CryptoEngine.makeProbeResponse(fixedChallenge, pinKey)
+        assertTrue(resp != null)
+        assertEquals(16, resp!!.size)
+        assertTrue(CryptoEngine.verifyProbeResponse(fixedChallenge, resp, pinKey))
+        assertFalse(CryptoEngine.verifyProbeResponse(fixedChallenge, ByteArray(16), pinKey))
+        val wrongKey = ByteArray(32) { 0x55 }
+        assertFalse(CryptoEngine.verifyProbeResponse(fixedChallenge, resp, wrongKey))
+        assertEquals("4e584f4bf8c5683d2653d822f375e9a5", resp.joinToString("") { "%02x".format(it) })
+    }
 }

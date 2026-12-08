@@ -306,6 +306,7 @@ private fun HomeScreen(p: ApplePalette) {
     var notifListenerGranted by remember { mutableStateOf(NXNotificationListenerService.isPermissionGranted(context)) }
     var notifSyncEnabled by remember { mutableStateOf(NXLinkPrefs.notificationSyncEnabled(context)) }
     var pairFingerprint by remember { mutableStateOf(NXLinkPrefs.pairFingerprint(context)) }
+    var showSafetyCode by remember { mutableStateOf(false) }
     var showPairing by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var toast by remember { mutableStateOf<String?>(null) }
@@ -515,22 +516,22 @@ private fun HomeScreen(p: ApplePalette) {
 
                     pairFingerprint?.let { fp ->
                         Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(12.dp),
-                            color = p.cardSubtle.copy(alpha = 0.72f)
+                            onClick = { showSafetyCode = !showSafetyCode },
+                            shape = RoundedCornerShape(10.dp),
+                            color = p.cardSubtle.copy(alpha = 0.65f)
                         ) {
                             Row(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Icon(Icons.Rounded.Shield, null, tint = p.accent, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Rounded.Lock, null, tint = if (state == LinkState.ACTIVE) p.green else p.inkSecondary, modifier = Modifier.size(13.dp))
                                 Text(
-                                    text = fp.safetyCode,
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = p.inkPrimary
+                                    text = if (showSafetyCode) "核对码 ${fp.digits}" else "已加密",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    fontFamily = if (showSafetyCode) FontFamily.Monospace else FontFamily.Default,
+                                    color = if (showSafetyCode) p.inkPrimary else p.inkSecondary
                                 )
                             }
                         }
@@ -1003,8 +1004,6 @@ private fun PairingBottomSheet(
     var feedback by remember { mutableStateOf<String?>(null) }
     var showClearConfirm by remember { mutableStateOf(false) }
     var showKeyPlain by remember { mutableStateOf(false) }
-    val resolvedKey = remember(code) { CryptoEngine.extractPairingKey(code) }
-    val previewFp = remember(resolvedKey) { resolvedKey?.let { CryptoEngine.pairFingerprintFromBase64(it) } }
     val isPinInput = remember(code) {
         val stripped = code.trim()
         stripped.isNotEmpty() && stripped.length <= 10 && stripped.all { it.isDigit() || it == ' ' || it == '-' }
@@ -1033,7 +1032,7 @@ private fun PairingBottomSheet(
                 Text("扫码配对", fontWeight = FontWeight.SemiBold, maxLines = 1)
             }
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("6 位配对码或密钥", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.inkPrimary, modifier = Modifier.weight(1f))
+                Text("6 位配对码", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.inkPrimary, modifier = Modifier.weight(1f))
                 TextButton(onClick = {
                     val pasted = context.getSystemService(ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.trim()
                     if (!pasted.isNullOrEmpty()) { code = pasted; feedback = null }
@@ -1059,30 +1058,6 @@ private fun PairingBottomSheet(
                 },
                 shape = RoundedCornerShape(14.dp)
             )
-            previewFp?.let { fp ->
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    color = p.cardSubtle.copy(alpha = 0.75f)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(Icons.Rounded.Shield, null, tint = p.accent, modifier = Modifier.size(16.dp))
-                        Text("安全码", fontSize = 12.5.sp, color = p.inkSecondary)
-                        Spacer(Modifier.weight(1f))
-                        Text(
-                            text = fp.digits,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            fontFamily = FontFamily.Monospace,
-                            color = p.inkPrimary
-                        )
-                    }
-                }
-            }
             feedback?.let { Text(it, fontSize = 12.sp, color = p.amber) }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
@@ -1095,7 +1070,7 @@ private fun PairingBottomSheet(
                 Button(
                     onClick = {
                         val keyB64 = CryptoEngine.extractPairingKey(code)
-                        if (keyB64 == null) feedback = "请输入 6 位数字配对码或有效密钥"
+                        if (keyB64 == null) feedback = "请输入 6 位数字配对码"
                         else { NXLinkPrefs.saveMasterKey(context, keyB64); onSavedAndReconnect() }
                     },
                     modifier = Modifier.weight(2f).height(46.dp),

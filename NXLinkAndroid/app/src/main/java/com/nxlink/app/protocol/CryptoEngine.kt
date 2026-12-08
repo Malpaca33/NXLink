@@ -79,6 +79,38 @@ object CryptoEngine {
         return out
     }
 
+    private val PROBE_CHALLENGE_PREFIX = byteArrayOf(0x4E, 0x58, 0x50, 0x42)
+    private val PROBE_RESPONSE_PREFIX = byteArrayOf(0x4E, 0x58, 0x4F, 0x4B)
+    const val PROBE_PACKET_BYTES = 16
+
+    fun makeProbeChallenge(): ByteArray {
+        val out = ByteArray(PROBE_PACKET_BYTES)
+        System.arraycopy(PROBE_CHALLENGE_PREFIX, 0, out, 0, 4)
+        val nonce = ByteArray(12).also { secureRandom.nextBytes(it) }
+        System.arraycopy(nonce, 0, out, 4, 12)
+        return out
+    }
+
+    fun makeProbeResponse(challenge: ByteArray, masterKey: ByteArray): ByteArray? {
+        if (challenge.size != PROBE_PACKET_BYTES || masterKey.size != NXLinkProtocol.MASTER_KEY_BYTES) return null
+        for (i in 0 until 4) {
+            if (challenge[i] != PROBE_CHALLENGE_PREFIX[i]) return null
+        }
+        val mac = Mac.getInstance(HMAC_ALGORITHM)
+        mac.init(SecretKeySpec(masterKey, HMAC_ALGORITHM))
+        val digest = mac.doFinal(challenge)
+        val out = ByteArray(PROBE_PACKET_BYTES)
+        System.arraycopy(PROBE_RESPONSE_PREFIX, 0, out, 0, 4)
+        System.arraycopy(digest, 0, out, 4, 12)
+        return out
+    }
+
+    fun verifyProbeResponse(challenge: ByteArray, response: ByteArray, masterKey: ByteArray): Boolean {
+        if (response.size != PROBE_PACKET_BYTES) return false
+        val expected = makeProbeResponse(challenge, masterKey) ?: return false
+        return constantTimeEquals(response, expected)
+    }
+
     private val X25519_SPKI_PREFIX = byteArrayOf(
         0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x03, 0x21, 0x00
     )

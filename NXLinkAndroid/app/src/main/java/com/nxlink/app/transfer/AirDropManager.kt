@@ -60,7 +60,7 @@ class AirDropManager(
     companion object {
         private const val TAG = "NXLinkAirDrop"
         private const val BLE_CHUNK_BYTES = 16_384
-        private const val RFCOMM_CHUNK_BYTES = 65_536
+        private const val RFCOMM_CHUNK_BYTES = 32_768
         private const val RFCOMM_BUFFER_BYTES = 65_536
         private const val TCP_CHUNK_BYTES = 245_760
         private const val TCP_CONNECT_TIMEOUT_MS = 1_800
@@ -296,7 +296,22 @@ class AirDropManager(
             probeAcceptJob = scope.launch(Dispatchers.IO) {
                 while (isActive && !ss.isClosed) {
                     val accepted = runCatching { ss.accept() }.getOrNull() ?: break
-                    runCatching { accepted.close() }
+                    scope.launch(Dispatchers.IO) {
+                        runCatching {
+                            accepted.tcpNoDelay = true
+                            accepted.soTimeout = CHANNEL_PROBE_SOCKET_TIMEOUT_MS
+                            val challenge = ByteArray(CryptoEngine.PROBE_PACKET_BYTES)
+                            val masterKey = clientProvider()?.activeMasterKey()
+                            if (masterKey != null && readExact(accepted.getInputStream(), challenge) == CryptoEngine.PROBE_PACKET_BYTES) {
+                                val reply = CryptoEngine.makeProbeResponse(challenge, masterKey)
+                                if (reply != null) {
+                                    accepted.getOutputStream().write(reply)
+                                    accepted.getOutputStream().flush()
+                                }
+                            }
+                        }
+                        runCatching { accepted.close() }
+                    }
                 }
             }
         }
@@ -369,7 +384,7 @@ class AirDropManager(
                 )
             } else emptyList()
             val reached = if (peerPort > 0 && candidates.isNotEmpty()) {
-                raceReachabilityTcpProbe(candidates, wifiNet, peerPort)
+                raceReachabilityTcpProbe(candidates, wifiNet, peerPort, client.activeMasterKey())
             } else null
             if (client.currentState != BleProximityClient.LinkState.ACTIVE) return@launch
             val localTruth = TransportNegotiation.evaluateLocalProbe(
@@ -401,7 +416,8 @@ class AirDropManager(
     private suspend fun raceReachabilityTcpProbe(
         candidates: List<TcpProbeCandidate>,
         wifiNetwork: Network?,
-        port: Int
+        port: Int,
+        masterKey: ByteArray
     ): TcpProbeCandidate? = withContext(Dispatchers.IO) {
         TransportNegotiation.raceCandidates(
             candidates = candidates,
@@ -409,23 +425,30 @@ class AirDropManager(
             loopbackHeadStartMs = 60L,
             probe = { candidate ->
                 val net = if (candidate.preferWifiNetwork) wifiNetwork else null
-                if (probeTcpConnect(candidate.ip, port, net)) true
-                else if (net != null && !candidate.isLoopback && probeTcpConnect(candidate.ip, port, null)) true
+                if (probeTcpConnect(candidate.ip, port, net, masterKey)) true
+                else if (net != null && !candidate.isLoopback && probeTcpConnect(candidate.ip, port, null, masterKey)) true
                 else null
             },
             cleanup = {}
         )?.first
     }
 
-    private suspend fun probeTcpConnect(ip: String, port: Int, network: Network?): Boolean {
+    private suspend fun probeTcpConnect(ip: String, port: Int, network: Network?, masterKey: ByteArray): Boolean {
         val sock = Socket()
         val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
             if (cause != null) runCatching { sock.close() }
         }
         return try {
             network?.bindSocket(sock)
+            sock.tcpNoDelay = true
             sock.connect(InetSocketAddress(ip, port), CHANNEL_PROBE_SOCKET_TIMEOUT_MS)
-            true
+            sock.soTimeout = CHANNEL_PROBE_SOCKET_TIMEOUT_MS
+            val challenge = CryptoEngine.makeProbeChallenge()
+            sock.getOutputStream().write(challenge)
+            sock.getOutputStream().flush()
+            val response = ByteArray(CryptoEngine.PROBE_PACKET_BYTES)
+            readExact(sock.getInputStream(), response) == CryptoEngine.PROBE_PACKET_BYTES &&
+                CryptoEngine.verifyProbeResponse(challenge, response, masterKey)
         } catch (_: Exception) {
             false
         } finally {
@@ -640,7 +663,7 @@ class AirDropManager(
                 null
             }
 
-            val initialRfcomm = if (initialSock == null && decision.reason == "rfcomm") {
+            val initialRfcomm = if (initialSock == null && (decision.reason == "rfcomm" || decision.reason == "tcp")) {
                 val addr = client.peerBtClassicAddr
                 val ch = client.peerRfcommChannel
                 if (!addr.isNullOrEmpty() && ch > 0) {
@@ -1229,8 +1252,16 @@ class AirDropManager(
                 hasWifiNetwork = wifiNet != null
             )
 
+            val knownIsoOnlyLan = lastObservedApIsolation && candidates.none { it.isLoopback || it.isVpn }
             val tcpResult = if (offer.tcpPort > 0 && candidates.isNotEmpty()) {
-                raceVerifiedTcpConnect(candidates, wifiNet, offer.tcpPort, key, offer.transferId)
+                raceVerifiedTcpConnect(
+                    candidates,
+                    wifiNet,
+                    offer.tcpPort,
+                    key,
+                    offer.transferId,
+                    overallTimeoutMs = if (knownIsoOnlyLan) 450L else TCP_RACE_TIMEOUT_MS
+                )
             } else null
 
             val inboundTruth = TransportNegotiation.evaluateLocalProbe(
@@ -1365,12 +1396,13 @@ class AirDropManager(
         wifiNetwork: Network?,
         port: Int,
         sessionKey: ByteArray,
-        transferId: String
+        transferId: String,
+        overallTimeoutMs: Long = TCP_RACE_TIMEOUT_MS
     ): Pair<TcpProbeCandidate, Socket>? = withContext(Dispatchers.IO) {
         val probe = expectedTcpProbe(sessionKey, transferId)
         TransportNegotiation.raceCandidates(
             candidates = candidates,
-            overallTimeoutMs = TCP_RACE_TIMEOUT_MS,
+            overallTimeoutMs = overallTimeoutMs,
             loopbackHeadStartMs = 60L,
             probe = { candidate ->
                 val net = if (candidate.preferWifiNetwork) wifiNetwork else null

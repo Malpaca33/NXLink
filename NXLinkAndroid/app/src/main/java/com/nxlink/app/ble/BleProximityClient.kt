@@ -132,6 +132,7 @@ class BleProximityClient(
 
     val currentState: LinkState get() = state
     fun activeSessionKey(): ByteArray? = sessionKey?.copyOf()
+    fun activeMasterKey(): ByteArray = masterKey.copyOf()
 
     fun beginRfcommTransfer() {
         rfcommActiveCount.incrementAndGet()
