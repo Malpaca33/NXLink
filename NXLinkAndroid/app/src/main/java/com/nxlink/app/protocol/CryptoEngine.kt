@@ -249,6 +249,7 @@ object CryptoEngine {
 
     data class SecurityFingerprint(val digits: String, val shortTag: String) {
         val formatted: String get() = "$digits · $shortTag"
+        val safetyCode: String get() = "安全码 $digits"
     }
 
     private val PIN6_STRIP_REGEX = Regex("[\\s\\-]+")

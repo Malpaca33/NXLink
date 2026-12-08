@@ -28,6 +28,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.selects.select
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.min
@@ -38,7 +39,8 @@ class BleProximityClient(
     private val deviceId: String,
     private val deviceName: String,
     private val listener: Listener,
-    private val localIpsProvider: () -> Pair<List<String>, List<String>> = { emptyList<String>() to emptyList() }
+    private val localIpsProvider: () -> Pair<List<String>, List<String>> = { emptyList<String>() to emptyList() },
+    private val localTcpPortProvider: () -> Int? = { null }
 ) {
     interface Listener {
         fun onStateChanged(state: LinkState)
@@ -46,6 +48,7 @@ class BleProximityClient(
         fun onClipReceived(text: String, timestampMs: Long)
         fun onPeerVerified(peerName: String, peerDeviceId: String)
         fun onSessionFingerprintChanged(fingerprint: String?) {}
+        fun onPingPong(message: PingPongMessage) {}
         fun onTransferOffer(offer: TransferOfferMessage) {}
         fun onTransferDecision(decision: TransferDecisionMessage) {}
         fun onTransferUpgrade(upgrade: TransferUpgradeMessage) {}
@@ -61,7 +64,7 @@ class BleProximityClient(
         SCANNING("正在寻找附近的 Mac…", "将手机靠近 Mac，自动建立加密直连"),
         CONNECTING("正在建立连接…", "即将就绪"),
         HANDSHAKING("正在验证设备身份…", "端到端密钥协商中"),
-        ACTIVE("已连接", "剪贴板与隔空投送已就绪"),
+        ACTIVE("已连接", "剪切板 · 文件投送已就绪"),
         STANDBY("已进入近场待机", "靠近 Mac 后自动恢复连接"),
         ERROR("蓝牙未就绪", "请确认手机与 Mac 蓝牙均已开启")
     }
@@ -98,6 +101,11 @@ class BleProximityClient(
         private set
     @Volatile var peerVpnIps: List<String> = emptyList()
         private set
+    @Volatile var peerTcpPort: Int = 0
+        private set
+    @Volatile private var localReportedChannel: String? = null
+    @Volatile private var localApIsolated: Boolean? = null
+    private val rfcommActiveCount = AtomicInteger(0)
     @Volatile private var smoothedRssi: Float? = null
     @Volatile private var lastInboundAt = 0L
     @Volatile private var pendingNonce: ByteArray? = null
@@ -125,6 +133,29 @@ class BleProximityClient(
     val currentState: LinkState get() = state
     fun activeSessionKey(): ByteArray? = sessionKey?.copyOf()
 
+    fun beginRfcommTransfer() {
+        rfcommActiveCount.incrementAndGet()
+    }
+
+    fun endRfcommTransfer() {
+        rfcommActiveCount.updateAndGet { (it - 1).coerceAtLeast(0) }
+    }
+
+    fun updateLocalChannelTruth(reportedChannel: String?, apIsolated: Boolean?) {
+        localReportedChannel = reportedChannel
+        localApIsolated = apIsolated
+    }
+
+    fun sendChannelPing(reportedChannel: String, apIsolated: Boolean): Boolean {
+        localReportedChannel = reportedChannel
+        localApIsolated = apIsolated
+        if (state != LinkState.ACTIVE) return false
+        return enqueueControl(
+            FrameType.PING_PONG,
+            PingPongMessage(true, System.currentTimeMillis(), reportedChannel, apIsolated).toJsonBytes()
+        )
+    }
+
     @SuppressLint("MissingPermission")
     fun requestHighSpeedLink(highSpeed: Boolean) {
         val g = gattHolder ?: return
@@ -151,7 +182,8 @@ class BleProximityClient(
         heartbeatJob = null; handshakeTimeoutJob = null; writerJob = null; sessionJob = null
         closeOutboundChannels()
         sessionKey = null; stagedText = null
-        peerLanIps = emptyList(); peerVpnIps = emptyList()
+        peerLanIps = emptyList(); peerVpnIps = emptyList(); peerTcpPort = 0
+        localReportedChannel = null; localApIsolated = null
         listener.onSessionFingerprintChanged(null)
         setState(LinkState.IDLE)
     }
@@ -297,7 +329,8 @@ class BleProximityClient(
                 closeOutboundChannels()
                 closeSocketQuietly()
                 sessionKey = null; pendingNonce = null; pendingEph = null
-                peerLanIps = emptyList(); peerVpnIps = emptyList()
+                peerLanIps = emptyList(); peerVpnIps = emptyList(); peerTcpPort = 0
+                localReportedChannel = null; localApIsolated = null
                 listener.onSessionFingerprintChanged(null)
                 if (running && state != LinkState.IDLE) {
                     if (state != LinkState.ERROR && state != LinkState.STANDBY) setState(LinkState.STANDBY)
@@ -337,6 +370,7 @@ class BleProximityClient(
         val eph = runCatching { CryptoEngine.generateEphemeralX25519() }.getOrNull()
         pendingNonce = nonce; pendingEph = eph
         val (lanIps, vpnIps) = runCatching { localIpsProvider() }.getOrDefault(emptyList<String>() to emptyList())
+        val localTcpPort = runCatching { localTcpPortProvider() }.getOrNull()?.takeIf { it > 0 }
         enqueueControl(
             FrameType.HELLO_AUTH,
             HelloAuthMessage(
@@ -349,7 +383,8 @@ class BleProximityClient(
                 ephemeralPubB64 = eph?.let { CryptoEngine.base64(it.publicKeyRaw32) },
                 deviceModel = Build.MODEL,
                 lanIps = lanIps.takeIf { it.isNotEmpty() },
-                vpnIps = vpnIps.takeIf { it.isNotEmpty() }
+                vpnIps = vpnIps.takeIf { it.isNotEmpty() },
+                tcpPort = localTcpPort
             ).toJsonBytes()
         )
         connectAttempt = 0
@@ -439,7 +474,16 @@ class BleProximityClient(
             FrameType.STREAM_CHUNK -> listener.onStreamChunk(StreamChunkCodec.decode(plain))
             FrameType.STREAM_ACK -> listener.onStreamAck(StreamAckMessage.parse(plain))
             FrameType.NOTIFICATION_SYNC -> listener.onNotificationSync(NotificationSyncMessage.parse(plain))
-            FrameType.PING_PONG -> if (PingPongMessage.parse(plain).ping) enqueueControl(FrameType.PING_PONG, PingPongMessage(false, System.currentTimeMillis()).toJsonBytes())
+            FrameType.PING_PONG -> {
+                val pp = PingPongMessage.parse(plain)
+                listener.onPingPong(pp)
+                if (pp.ping) {
+                    enqueueControl(
+                        FrameType.PING_PONG,
+                        PingPongMessage(false, System.currentTimeMillis(), localReportedChannel, localApIsolated).toJsonBytes()
+                    )
+                }
+            }
             else -> Unit
         }
     }
@@ -463,7 +507,21 @@ class BleProximityClient(
         peerRfcommChannel = h.rfcommChannel ?: 0
         peerLanIps = h.lanIps.orEmpty()
         peerVpnIps = h.vpnIps.orEmpty()
-        enqueueControl(FrameType.HELLO_AUTH, HelloAuthMessage(3, "android", deviceId, deviceName, CryptoEngine.base64(aNonce), CryptoEngine.authHmacBase64(key, h.deviceId), deviceModel = Build.MODEL).toJsonBytes())
+        peerTcpPort = h.tcpPort ?: 0
+        val localTcpPort = runCatching { localTcpPortProvider() }.getOrNull()?.takeIf { it > 0 }
+        enqueueControl(
+            FrameType.HELLO_AUTH,
+            HelloAuthMessage(
+                step = 3,
+                role = "android",
+                deviceId = deviceId,
+                deviceName = deviceName,
+                nonceB64 = CryptoEngine.base64(aNonce),
+                authHmacB64 = CryptoEngine.authHmacBase64(key, h.deviceId),
+                deviceModel = Build.MODEL,
+                tcpPort = localTcpPort
+            ).toJsonBytes()
+        )
         handshakeTimeoutJob?.cancel(); handshakeTimeoutJob = null
         setState(LinkState.ACTIVE)
         listener.onSessionFingerprintChanged(CryptoEngine.sessionFingerprint(key))
@@ -477,8 +535,15 @@ class BleProximityClient(
         heartbeatJob = scope.launch {
             while (isActive) {
                 delay(NXLinkProtocol.HEARTBEAT_INTERVAL_MS)
+                if (rfcommActiveCount.get() > 0) {
+                    lastInboundAt = SystemClock.elapsedRealtime()
+                    continue
+                }
                 if (SystemClock.elapsedRealtime() - lastInboundAt > NXLinkProtocol.HEARTBEAT_TIMEOUT_MS) { closeSocketQuietly(); break }
-                enqueueControl(FrameType.PING_PONG, PingPongMessage(true, System.currentTimeMillis()).toJsonBytes())
+                enqueueControl(
+                    FrameType.PING_PONG,
+                    PingPongMessage(true, System.currentTimeMillis(), localReportedChannel, localApIsolated).toJsonBytes()
+                )
             }
         }
     }
@@ -536,7 +601,8 @@ class BleProximityClient(
         closeOutboundChannels()
         closeSocketQuietly()
         sessionKey = null; pendingNonce = null; pendingEph = null; smoothedRssi = null; farSinceMs = 0L
-        peerLanIps = emptyList(); peerVpnIps = emptyList()
+        peerLanIps = emptyList(); peerVpnIps = emptyList(); peerTcpPort = 0
+        localReportedChannel = null; localApIsolated = null
         listener.onSessionFingerprintChanged(null)
         setState(next)
         if (next == LinkState.STANDBY && running) { useServiceFilter = true; beginScan(lowPower = true) }

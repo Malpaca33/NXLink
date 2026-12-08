@@ -56,9 +56,9 @@ class PushClipboardActivity : Activity() {
         handler.removeCallbacksAndMessages(null)
         val text = readPrimaryClipboardText()
         if (text.isNullOrEmpty()) {
-            Toast.makeText(applicationContext, "剪贴板为空或已被敏感保护拦截", Toast.LENGTH_SHORT).show()
+            Toast.makeText(applicationContext, "剪切板为空或已被敏感保护拦截", Toast.LENGTH_SHORT).show()
         } else {
-            dispatchText(text, "已推送剪贴板到 Mac")
+            dispatchText(text, "已推送剪切板到 Mac")
         }
         finishSilently()
     }
@@ -85,7 +85,7 @@ class PushClipboardActivity : Activity() {
 
     private fun dispatchText(text: String, toastMessage: String) {
         if (NXLinkPrefs.masterKeyBytes(this) == null) {
-            Toast.makeText(applicationContext, "请先打开 NXLink 配对 Mac", Toast.LENGTH_SHORT).show()
+            Toast.makeText(applicationContext, "请先打开 Laink 配对 Mac", Toast.LENGTH_SHORT).show()
             return
         }
         if (!NXLinkDaemonService.isRunning) {

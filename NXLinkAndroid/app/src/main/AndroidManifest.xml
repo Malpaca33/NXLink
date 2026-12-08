@@ -66,7 +66,7 @@
         <activity
             android:name=".ui.ShareReceiveActivity"
             android:exported="true"
-            android:label="隔空投送到 Mac"
+            android:label="Laink 投送到 Mac"
             android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
@@ -99,7 +99,7 @@
             android:excludeFromRecents="true"
             android:noHistory="true"
             android:taskAffinity=""
-            android:label="发到 Mac"
+            android:label="Laink 发到 Mac"
             android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter>
                 <action android:name="android.intent.action.PROCESS_TEXT" />
@@ -112,7 +112,7 @@
             android:name=".service.PushClipboardTileService"
             android:exported="true"
             android:icon="@mipmap/ic_launcher"
-            android:label="推送到 Mac"
+            android:label="Laink 推送"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
@@ -122,7 +122,7 @@
         <service
             android:name=".service.NXNotificationListenerService"
             android:exported="true"
-            android:label="NXLink 通知同步"
+            android:label="Laink 通知同步"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />

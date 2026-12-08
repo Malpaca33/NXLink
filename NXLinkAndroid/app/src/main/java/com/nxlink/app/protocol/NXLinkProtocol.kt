@@ -146,7 +146,8 @@ data class HelloAuthMessage(
     val btClassicAddr: String? = null,
     val rfcommChannel: Int? = null,
     val lanIps: List<String>? = null,
-    val vpnIps: List<String>? = null
+    val vpnIps: List<String>? = null,
+    val tcpPort: Int? = null
 ) {
     fun toJsonBytes(): ByteArray = JSONObject().apply {
         put("step", step); put("role", role); put("deviceId", deviceId); put("deviceName", deviceName)
@@ -157,6 +158,7 @@ data class HelloAuthMessage(
         if (rfcommChannel != null) put("rfcommChannel", rfcommChannel)
         if (!lanIps.isNullOrEmpty()) put("lanIps", JSONArray(lanIps))
         if (!vpnIps.isNullOrEmpty()) put("vpnIps", JSONArray(vpnIps))
+        if (tcpPort != null) put("tcpPort", tcpPort)
     }.toString().toByteArray(Charsets.UTF_8)
 
     companion object {
@@ -164,6 +166,7 @@ data class HelloAuthMessage(
             val ch = if (has("rfcommChannel") && !isNull("rfcommChannel")) optInt("rfcommChannel") else null
             val lans = optJSONArray("lanIps")?.toStringList()?.takeIf { it.isNotEmpty() }
             val vpns = optJSONArray("vpnIps")?.toStringList()?.takeIf { it.isNotEmpty() }
+            val port = if (has("tcpPort") && !isNull("tcpPort")) optInt("tcpPort") else null
             HelloAuthMessage(
                 getInt("step"),
                 optString("role", "android"),
@@ -176,7 +179,8 @@ data class HelloAuthMessage(
                 optNullableString("btClassicAddr"),
                 ch,
                 lans,
-                vpns
+                vpns,
+                port
             )
         }
     }
@@ -201,10 +205,29 @@ data class ClipInlineMessage(val clipId: String, val mimeType: String, val sha25
     }
 }
 
-data class PingPongMessage(val ping: Boolean, val ts: Long) {
-    fun toJsonBytes(): ByteArray = JSONObject().put("ping", ping).put("ts", ts).toString().toByteArray(Charsets.UTF_8)
+data class PingPongMessage(
+    val ping: Boolean,
+    val ts: Long,
+    val reportedChannel: String? = null,
+    val apIsolated: Boolean? = null
+) {
+    fun toJsonBytes(): ByteArray = JSONObject().apply {
+        put("ping", ping)
+        put("ts", ts)
+        if (reportedChannel != null) put("reportedChannel", reportedChannel)
+        if (apIsolated != null) put("apIsolated", apIsolated)
+    }.toString().toByteArray(Charsets.UTF_8)
+
     companion object {
-        fun parse(bytes: ByteArray): PingPongMessage = JSONObject(String(bytes, Charsets.UTF_8)).run { PingPongMessage(optBoolean("ping", true), optLong("ts", 0L)) }
+        fun parse(bytes: ByteArray): PingPongMessage = JSONObject(String(bytes, Charsets.UTF_8)).run {
+            val iso = if (has("apIsolated") && !isNull("apIsolated")) optBoolean("apIsolated") else null
+            PingPongMessage(
+                optBoolean("ping", true),
+                optLong("ts", 0L),
+                optNullableString("reportedChannel"),
+                iso
+            )
+        }
     }
 }
 

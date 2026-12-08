@@ -16,13 +16,13 @@ class DebugClipboardReceiver : BroadcastReceiver() {
             ACTION_SET -> {
                 val text = intent.getStringExtra("text") ?: return
                 clipboard.setPrimaryClip(ClipData.newPlainText("NXLinkDebug", text))
-                Log.i(TAG, "写入剪贴板：$text")
+                Log.i(TAG, "写入剪切板：$text")
             }
 
             ACTION_GET -> {
                 val current = clipboard.primaryClip?.takeIf { it.itemCount > 0 }
                     ?.getItemAt(0)?.text?.toString()
-                Log.i(TAG, "当前剪贴板：${current ?: "<空/无权限>"}")
+                Log.i(TAG, "当前剪切板：${current ?: "<空/无权限>"}")
             }
         }
     }

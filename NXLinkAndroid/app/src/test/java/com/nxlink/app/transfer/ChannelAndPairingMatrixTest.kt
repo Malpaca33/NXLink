@@ -312,4 +312,86 @@ class ChannelAndPairingMatrixTest {
         )
         assertNull(fallback)
     }
+
+    @Test
+    fun channelTruthNeverFalselyReportsWifiWhenProbeFails() {
+        val campusIsolated = TransportNegotiation.evaluateLocalProbe(
+            reachedCandidate = null,
+            localLanIps = listOf("10.163.173.10"),
+            peerLanIps = listOf("10.163.180.20"),
+            hasLocalWifi = true,
+            probedTcp = true
+        )
+        assertEquals(ActiveChannel.BLE, campusIsolated.channel)
+        assertTrue(campusIsolated.apIsolated)
+        assertEquals("isolated", campusIsolated.reportedChannel)
+        assertEquals("蓝牙 · Wi-Fi隔离", campusIsolated.badge)
+        assertNotNull(campusIsolated.hint)
+
+        val hotspotIsolated = TransportNegotiation.evaluateLocalProbe(
+            reachedCandidate = null,
+            localLanIps = listOf("172.20.10.3"),
+            peerLanIps = listOf("172.20.10.2"),
+            hasLocalWifi = true,
+            probedTcp = true
+        )
+        assertEquals(ActiveChannel.BLE, hotspotIsolated.channel)
+        assertTrue(hotspotIsolated.apIsolated)
+        assertEquals("isolated", hotspotIsolated.reportedChannel)
+
+        val noPortBle = TransportNegotiation.evaluateLocalProbe(
+            reachedCandidate = null,
+            localLanIps = listOf("192.168.1.5"),
+            peerLanIps = listOf("192.168.1.9"),
+            hasLocalWifi = true,
+            probedTcp = false
+        )
+        assertEquals(ActiveChannel.BLE, noPortBle.channel)
+        assertFalse(noPortBle.apIsolated)
+        assertEquals("ble", noPortBle.reportedChannel)
+        assertEquals("蓝牙", noPortBle.badge)
+
+        val verifiedWifi = TransportNegotiation.evaluateLocalProbe(
+            reachedCandidate = TcpProbeCandidate("192.168.1.9", isLoopback = false, preferWifiNetwork = true, isVpn = false, sameSubnet = true),
+            localLanIps = listOf("192.168.1.5"),
+            peerLanIps = listOf("192.168.1.9"),
+            hasLocalWifi = true,
+            probedTcp = true
+        )
+        assertEquals(ActiveChannel.WIFI, verifiedWifi.channel)
+        assertFalse(verifiedWifi.apIsolated)
+        assertEquals("wifi", verifiedWifi.reportedChannel)
+        assertEquals("Wi-Fi", verifiedWifi.badge)
+
+        val verifiedUsb = TransportNegotiation.evaluateLocalProbe(
+            reachedCandidate = TcpProbeCandidate("127.0.0.1", isLoopback = true, preferWifiNetwork = false, isVpn = false, sameSubnet = false),
+            localLanIps = listOf("10.163.173.10"),
+            peerLanIps = listOf("127.0.0.1", "10.163.173.20"),
+            hasLocalWifi = true,
+            probedTcp = true
+        )
+        assertEquals(ActiveChannel.USB, verifiedUsb.channel)
+        assertFalse(verifiedUsb.apIsolated)
+        assertEquals("usb", verifiedUsb.reportedChannel)
+        assertEquals("USB", verifiedUsb.badge)
+    }
+
+    @Test
+    fun channelTruthReconciliationIsSymmetricAcrossPhoneAndMac() {
+        val usb = TransportNegotiation.truthFromWire("usb", false)!!
+        val wifi = TransportNegotiation.truthFromWire("wifi", false)!!
+        val isolated = TransportNegotiation.truthFromWire("isolated", true)!!
+        val ble = TransportNegotiation.truthFromWire("ble", false)!!
+
+        assertEquals(usb, TransportNegotiation.reconcileChannelTruth(ble, usb))
+        assertEquals(usb, TransportNegotiation.reconcileChannelTruth(usb, wifi))
+        assertEquals(wifi, TransportNegotiation.reconcileChannelTruth(wifi, isolated))
+        assertEquals(wifi, TransportNegotiation.reconcileChannelTruth(isolated, wifi))
+        assertEquals(isolated, TransportNegotiation.reconcileChannelTruth(ble, isolated))
+        assertEquals(isolated, TransportNegotiation.reconcileChannelTruth(isolated, ble))
+        assertEquals(ble, TransportNegotiation.reconcileChannelTruth(ble, ble))
+        assertEquals("蓝牙 · Wi-Fi隔离", isolated.badge)
+        assertEquals("蓝牙", ble.badge)
+        assertNull(TransportNegotiation.truthFromWire(null, null))
+    }
 }

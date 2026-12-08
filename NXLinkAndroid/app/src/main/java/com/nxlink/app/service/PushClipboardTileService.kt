@@ -12,7 +12,7 @@ class PushClipboardTileService : TileService() {
     override fun onStartListening() {
         super.onStartListening()
         val tile = qsTile ?: return
-        tile.label = "推送到 Mac"
+        tile.label = "Laink 推送"
         tile.state = if (NXLinkDaemonService.isRunning) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.updateTile()
     }

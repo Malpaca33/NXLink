@@ -12,6 +12,7 @@ import com.nxlink.app.protocol.HelloAuthMessage
 import com.nxlink.app.protocol.NXLinkProtocol
 import com.nxlink.app.protocol.NXProtocolException
 import com.nxlink.app.protocol.NotificationSyncMessage
+import com.nxlink.app.protocol.PingPongMessage
 import com.nxlink.app.protocol.StreamChunkCodec
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -182,6 +183,45 @@ class ProtocolParityTest {
         val parsed = HelloAuthMessage.parse(json.toByteArray())
         assertEquals(1, parsed.step)
         assertEquals(null, parsed.authHmacB64)
+        assertNull(parsed.tcpPort)
+    }
+
+    @Test
+    fun helloAuthTcpPortAndPingPongChannelFieldsRoundTrip() {
+        val hello = HelloAuthMessage(
+            step = 2,
+            role = "mac",
+            deviceId = "mac-1",
+            deviceName = "MacBook Pro",
+            nonceB64 = "AAAAAAAAAAAAAAAAAAAAAA==",
+            authHmacB64 = "BBBBBBBBBBBBBBBBBBBBBB==",
+            lanIps = listOf("10.163.173.12"),
+            vpnIps = listOf("100.64.0.2"),
+            tcpPort = 54321
+        )
+        val helloJson = String(hello.toJsonBytes(), Charsets.UTF_8)
+        assertTrue(helloJson.contains("\"tcpPort\":54321"))
+        val parsedHello = HelloAuthMessage.parse(hello.toJsonBytes())
+        assertEquals(54321, parsedHello.tcpPort)
+        assertEquals(listOf("10.163.173.12"), parsedHello.lanIps)
+
+        val ping = PingPongMessage(
+            ping = true,
+            ts = 1733660000000L,
+            reportedChannel = "isolated",
+            apIsolated = true
+        )
+        val pingJson = String(ping.toJsonBytes(), Charsets.UTF_8)
+        assertTrue(pingJson.contains("\"reportedChannel\":\"isolated\""))
+        assertTrue(pingJson.contains("\"apIsolated\":true"))
+        val parsedPing = PingPongMessage.parse(ping.toJsonBytes())
+        assertEquals(ping, parsedPing)
+
+        val legacyPong = PingPongMessage.parse("{\"ping\":false,\"ts\":42}".toByteArray(Charsets.UTF_8))
+        assertFalse(legacyPong.ping)
+        assertEquals(42L, legacyPong.ts)
+        assertNull(legacyPong.reportedChannel)
+        assertNull(legacyPong.apIsolated)
     }
 
     @Test
@@ -274,6 +314,7 @@ class ProtocolParityTest {
         assertEquals("082 897", pairFp.digits)
         assertEquals("D645-F0D3", pairFp.shortTag)
         assertEquals("082 897 · D645-F0D3", pairFp.formatted)
+        assertEquals("安全码 082 897", pairFp.safetyCode)
         assertEquals(pairFp, CryptoEngine.pairFingerprintFromBase64(expectedB64))
 
         assertEquals("184 468", CryptoEngine.sessionFingerprint(mk))

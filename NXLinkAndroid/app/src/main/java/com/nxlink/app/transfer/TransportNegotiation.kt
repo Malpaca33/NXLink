@@ -7,12 +7,20 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicInteger
 
-enum class ActiveChannel(val badge: String) {
-    USB("USB"),
-    WIFI("Wi-Fi"),
-    BLE("BLE"),
-    NONE("未连接")
+enum class ActiveChannel(val badge: String, val wireName: String) {
+    USB("USB", "usb"),
+    WIFI("Wi-Fi", "wifi"),
+    BLE("蓝牙", "ble"),
+    NONE("未连接", "ble")
 }
+
+data class ChannelTruth(
+    val channel: ActiveChannel,
+    val apIsolated: Boolean,
+    val reportedChannel: String,
+    val badge: String,
+    val hint: String?
+)
 
 data class LocalIpSnapshot(
     val lanIps: List<String>,
@@ -134,18 +142,79 @@ object TransportNegotiation {
         return loopback + sameSubnet + otherLan + vpn
     }
 
+    const val CHANNEL_USB = "usb"
+    const val CHANNEL_WIFI = "wifi"
+    const val CHANNEL_ISOLATED = "isolated"
+    const val CHANNEL_BLE = "ble"
+    const val AP_ISOLATION_HINT = "Wi-Fi 已隔离互访，可切手机热点 / USB / Tailscale"
+
     fun detectLikelyApIsolation(
         localLanIps: List<String>,
         peerLanIps: List<String>,
         tcpSucceeded: Boolean
     ): Boolean {
         if (tcpSucceeded) return false
-        val localSubnets = localLanIps.mapNotNull { subnet24(it) }.toSet()
-        if (localSubnets.isEmpty()) return false
-        return peerLanIps.any { peer ->
-            val ip = peer.trim()
-            ip != "127.0.0.1" && isPrivateLanIpv4(ip) && subnet24(ip) in localSubnets
+        val localPrivate = localLanIps.map { it.trim() }.filter { it != "127.0.0.1" && isPrivateLanIpv4(it) }
+        val peerPrivate = peerLanIps.map { it.trim() }.filter { it != "127.0.0.1" && isPrivateLanIpv4(it) }
+        if (localPrivate.isEmpty() || peerPrivate.isEmpty()) return false
+        val localSubnets = localPrivate.mapNotNull { subnet24(it) }.toSet()
+        if (peerPrivate.any { subnet24(it) in localSubnets }) return true
+        if (localPrivate.any { it.startsWith("10.") } && peerPrivate.any { it.startsWith("10.") }) return true
+        return false
+    }
+
+    fun evaluateLocalProbe(
+        reachedCandidate: TcpProbeCandidate?,
+        localLanIps: List<String>,
+        peerLanIps: List<String>,
+        hasLocalWifi: Boolean,
+        probedTcp: Boolean
+    ): ChannelTruth {
+        if (reachedCandidate != null) {
+            return if (reachedCandidate.isLoopback) {
+                ChannelTruth(ActiveChannel.USB, false, CHANNEL_USB, ActiveChannel.USB.badge, null)
+            } else {
+                ChannelTruth(ActiveChannel.WIFI, false, CHANNEL_WIFI, ActiveChannel.WIFI.badge, null)
+            }
         }
+        val isolated = probedTcp && (
+            detectLikelyApIsolation(localLanIps, peerLanIps, tcpSucceeded = false) ||
+                (hasLocalWifi && localLanIps.any { isIphoneHotspotSubnet(it) } && peerLanIps.any { it != "127.0.0.1" && isPrivateLanIpv4(it) })
+            )
+        return if (isolated) {
+            ChannelTruth(ActiveChannel.BLE, true, CHANNEL_ISOLATED, "蓝牙 · Wi-Fi隔离", AP_ISOLATION_HINT)
+        } else {
+            ChannelTruth(ActiveChannel.BLE, false, CHANNEL_BLE, ActiveChannel.BLE.badge, null)
+        }
+    }
+
+    fun truthFromWire(reportedChannel: String?, apIsolated: Boolean?): ChannelTruth? {
+        val normalized = reportedChannel?.trim()?.lowercase()
+        val effective = when {
+            normalized == CHANNEL_USB -> CHANNEL_USB
+            normalized == CHANNEL_WIFI -> CHANNEL_WIFI
+            normalized == CHANNEL_ISOLATED || apIsolated == true -> CHANNEL_ISOLATED
+            normalized == CHANNEL_BLE -> CHANNEL_BLE
+            else -> return null
+        }
+        return when (effective) {
+            CHANNEL_USB -> ChannelTruth(ActiveChannel.USB, false, CHANNEL_USB, ActiveChannel.USB.badge, null)
+            CHANNEL_WIFI -> ChannelTruth(ActiveChannel.WIFI, false, CHANNEL_WIFI, ActiveChannel.WIFI.badge, null)
+            CHANNEL_ISOLATED -> ChannelTruth(ActiveChannel.BLE, true, CHANNEL_ISOLATED, "蓝牙 · Wi-Fi隔离", AP_ISOLATION_HINT)
+            else -> ChannelTruth(ActiveChannel.BLE, false, CHANNEL_BLE, ActiveChannel.BLE.badge, null)
+        }
+    }
+
+    fun reconcileChannelTruth(local: ChannelTruth, peer: ChannelTruth?): ChannelTruth {
+        if (peer == null) return local
+        return if (wireRank(local.reportedChannel) >= wireRank(peer.reportedChannel)) local else peer
+    }
+
+    private fun wireRank(wire: String): Int = when (wire) {
+        CHANNEL_USB -> 3
+        CHANNEL_WIFI -> 2
+        CHANNEL_ISOLATED -> 1
+        else -> 0
     }
 
     suspend fun <T> raceCandidates(

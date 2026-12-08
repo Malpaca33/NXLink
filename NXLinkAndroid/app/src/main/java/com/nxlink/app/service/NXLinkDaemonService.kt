@@ -231,6 +231,7 @@ class NXLinkDaemonService : Service() {
         override fun onStateChanged(state: BleProximityClient.LinkState) {
             DaemonState.state.value = state
             if (state != BleProximityClient.LinkState.ACTIVE) {
+                if (::airDrop.isInitialized) airDrop.resetChannelTruth()
                 DaemonState.activeChannel.value = ActiveChannel.NONE
                 DaemonState.channelHint.value = null
                 DaemonState.apIsolationSuspected.value = false
@@ -240,10 +241,13 @@ class NXLinkDaemonService : Service() {
         override fun onRssiChanged(smoothedRssi: Int) { DaemonState.rssi.value = smoothedRssi }
         override fun onPeerVerified(peerName: String, peerDeviceId: String) {
             DaemonState.peerName.value = peerName
-            if (::airDrop.isInitialized) airDrop.reprobeNetworkChannel()
+            if (::airDrop.isInitialized) airDrop.reprobeNetworkChannel(resetPeerTruth = true)
         }
         override fun onSessionFingerprintChanged(fingerprint: String?) {
             DaemonState.sessionFingerprint.value = fingerprint
+        }
+        override fun onPingPong(message: PingPongMessage) {
+            if (::airDrop.isInitialized) airDrop.onPeerPingPong(message)
         }
         override fun onTransferOffer(offer: TransferOfferMessage) { airDrop.onTransferOffer(offer) }
         override fun onTransferDecision(decision: TransferDecisionMessage) { airDrop.onTransferDecision(decision) }
@@ -263,8 +267,8 @@ class NXLinkDaemonService : Service() {
     override fun onCreate() {
         super.onCreate()
         notificationManager = getSystemService(NotificationManager::class.java)
-        notificationManager.createNotificationChannel(NotificationChannel(CHANNEL_ID, "NXLink 近场同步", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) })
-        notificationManager.createNotificationChannel(NotificationChannel(AIRDROP_CHANNEL_ID, "NXLink 隔空投送", NotificationManager.IMPORTANCE_DEFAULT))
+        notificationManager.createNotificationChannel(NotificationChannel(CHANNEL_ID, "Laink 近场同步", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) })
+        notificationManager.createNotificationChannel(NotificationChannel(AIRDROP_CHANNEL_ID, "Laink 隔空投送", NotificationManager.IMPORTANCE_DEFAULT))
         startForeground(NOTIFICATION_ID, buildDaemonNotification("正在初始化…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
 
         val masterKey = NXLinkPrefs.masterKeyBytes(this) ?: run { stopSelf(); return }
@@ -308,7 +312,8 @@ class NXLinkDaemonService : Service() {
             localIpsProvider = {
                 val snap = airDrop.collectLocalIpSnapshot()
                 snap.lanIps to snap.vpnIps
-            }
+            },
+            localTcpPortProvider = { airDrop.localProbeTcpPort() }
         )
         clipboard.start(
             onLocalText = { text ->
@@ -416,7 +421,8 @@ class NXLinkDaemonService : Service() {
                     localIpsProvider = {
                         val snap = airDrop.collectLocalIpSnapshot()
                         snap.lanIps to snap.vpnIps
-                    }
+                    },
+                    localTcpPortProvider = { airDrop.localProbeTcpPort() }
                 )
                 client.start()
                 started = true
@@ -452,8 +458,8 @@ class NXLinkDaemonService : Service() {
         val openIntent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val lines = DaemonState.recent.value
         val latest = lines.firstOrNull()
-        val title = "NXLink · $stateText"
-        val body = if (latest == null) "${if (DaemonState.backgroundCapable.value) "后台全局" else "前台模式"} · 剪贴板与隔空投送就绪"
+        val title = "Laink · $stateText"
+        val body = if (latest == null) "${if (DaemonState.backgroundCapable.value) "后台全局" else "前台模式"} · 剪切板与文件投送就绪"
         else "${latest.sourceTag}${latest.time}> ${latest.preview}"
         val copyIntent = PendingIntent.getService(this, 1, Intent(this, NXLinkDaemonService::class.java).apply { action = ACTION_COPY_LATEST }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val pushIntent = PendingIntent.getActivity(this, 2, Intent(this, PushClipboardActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
@@ -501,8 +507,8 @@ class NXLinkDaemonService : Service() {
             .apply { if (pi != null) setContentIntent(pi) }
 
         if (count == 1) {
-            val sub = if (mimeType.startsWith("image/") || mimeType.startsWith("video/")) "$fileName · 已存入相册 DCIM/NXLink" else "$fileName · 已存入下载/NXLink"
-            builder.setContentTitle(if (isClipImage) "已收到 Mac 剪贴板图片" else "隔空投送已接收")
+            val sub = if (mimeType.startsWith("image/") || mimeType.startsWith("video/")) "$fileName · 已存入相册 DCIM/Laink" else "$fileName · 已存入下载/Laink"
+            builder.setContentTitle(if (isClipImage) "已收到 Mac 剪切板图片" else "隔空投送已接收")
                 .setContentText(sub)
         } else {
             val inbox = Notification.InboxStyle().setSummaryText("共 $count 项")

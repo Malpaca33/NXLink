@@ -44,7 +44,7 @@ class QrScannerActivity : ComponentActivity() {
         textureView = TextureView(this)
         root.addView(textureView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         val hint = TextView(this).apply {
-            text = "对准 Mac 手机互联中的配对二维码"
+            text = "对准 Mac Laink 中的配对二维码"
             setTextColor(0xFFFFFFFF.toInt())
             textSize = 15f
             setPadding(36, 18, 36, 18)

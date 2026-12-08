@@ -296,7 +296,6 @@ private fun HomeScreen(p: ApplePalette) {
     val bgCapable by DaemonState.backgroundCapable.collectAsState()
     val outboundTransfer by DaemonState.outboundTransfer.collectAsState()
     val inboundTransfer by DaemonState.inboundTransfer.collectAsState()
-    val sessionFingerprint by DaemonState.sessionFingerprint.collectAsState()
     val activeChannel by DaemonState.activeChannel.collectAsState()
     val channelHint by DaemonState.channelHint.collectAsState()
     val apIsolationSuspected by DaemonState.apIsolationSuspected.collectAsState()
@@ -305,6 +304,7 @@ private fun HomeScreen(p: ApplePalette) {
     var shizukuRunning by remember { mutableStateOf(false) }
     var shizukuAuthed by remember { mutableStateOf(false) }
     var notifListenerGranted by remember { mutableStateOf(NXNotificationListenerService.isPermissionGranted(context)) }
+    var notifSyncEnabled by remember { mutableStateOf(NXLinkPrefs.notificationSyncEnabled(context)) }
     var pairFingerprint by remember { mutableStateOf(NXLinkPrefs.pairFingerprint(context)) }
     var showPairing by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
@@ -375,6 +375,7 @@ private fun HomeScreen(p: ApplePalette) {
             shizukuRunning = ShizukuBridge.isRunning()
             shizukuAuthed = ShizukuBridge.isAuthorized()
             notifListenerGranted = NXNotificationListenerService.isPermissionGranted(context)
+            notifSyncEnabled = NXLinkPrefs.notificationSyncEnabled(context)
             hasCode = CryptoEngine.isMasterKeyValid(NXLinkPrefs.masterKeyB64(context) ?: "")
             pairFingerprint = NXLinkPrefs.pairFingerprint(context)
             delay(1200)
@@ -394,8 +395,7 @@ private fun HomeScreen(p: ApplePalette) {
         missingPermission -> "允许蓝牙与通知权限"
         !bluetoothOn -> "请开启蓝牙"
         !hasCode -> "请扫码或输入 6 位配对码"
-        apIsolationSuspected && channelHint != null -> channelHint!!
-        state == LinkState.ACTIVE -> "剪贴板 · 投送 · 通知已就绪"
+        state == LinkState.ACTIVE -> if (notifSyncEnabled) "剪切板 · 文件投送 · 通知已就绪" else "剪切板 · 文件投送已就绪"
         else -> state.hint
     }
 
@@ -417,7 +417,7 @@ private fun HomeScreen(p: ApplePalette) {
                     modifier = Modifier.size(32.dp).clip(RoundedCornerShape(8.dp))
                 )
                 Spacer(Modifier.width(10.dp))
-                Text("NXLink", fontSize = 21.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.4).sp, color = p.inkPrimary)
+                Text("Laink", fontSize = 21.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.4).sp, color = p.inkPrimary)
                 Spacer(Modifier.weight(1f))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Surface(onClick = { showPairing = true }, shape = CircleShape, color = p.card, border = BorderStroke(0.5.dp, p.border)) {
@@ -468,7 +468,11 @@ private fun HomeScreen(p: ApplePalette) {
                                             activeChannel == ActiveChannel.USB -> p.green
                                             else -> p.accent
                                         }
-                                        val channelLabel = if (activeChannel == ActiveChannel.NONE) ActiveChannel.BLE.badge else activeChannel.badge
+                                        val channelLabel = when {
+                                            apIsolationSuspected -> "蓝牙 · Wi-Fi隔离"
+                                            activeChannel == ActiveChannel.NONE -> ActiveChannel.BLE.badge
+                                            else -> activeChannel.badge
+                                        }
                                         StatusPill(channelIcon, channelLabel, channelTint)
                                     }
                                     Text(devTitle, fontSize = 19.sp, fontWeight = FontWeight.Bold, lineHeight = 24.sp, color = p.inkPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -482,7 +486,29 @@ private fun HomeScreen(p: ApplePalette) {
                                         StatusPill(Icons.Rounded.Lock, "端到端加密", p.accent)
                                     }
                                 }
-                                Text(sub, fontSize = 12.5.sp, color = if (apIsolationSuspected) p.amber else p.inkSecondary)
+                                Text(sub, fontSize = 12.5.sp, color = p.inkSecondary)
+                            }
+                        }
+                    }
+
+                    if (state == LinkState.ACTIVE && apIsolationSuspected) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = p.amber.copy(alpha = 0.12f)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Rounded.Wifi, null, tint = p.amber, modifier = Modifier.size(15.dp))
+                                Text(
+                                    text = channelHint ?: "Wi-Fi 已隔离互访，可切手机热点 / USB / Tailscale",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = p.amber
+                                )
                             }
                         }
                     }
@@ -500,22 +526,12 @@ private fun HomeScreen(p: ApplePalette) {
                             ) {
                                 Icon(Icons.Rounded.Shield, null, tint = p.accent, modifier = Modifier.size(16.dp))
                                 Text(
-                                    text = fp.formatted,
-                                    fontSize = 13.sp,
+                                    text = fp.safetyCode,
+                                    fontSize = 13.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     fontFamily = FontFamily.Monospace,
                                     color = p.inkPrimary
                                 )
-                                Spacer(Modifier.weight(1f))
-                                sessionFingerprint?.let { sfp ->
-                                    Text(
-                                        text = sfp,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = p.green
-                                    )
-                                }
                             }
                         }
                     }
@@ -584,7 +600,7 @@ private fun HomeScreen(p: ApplePalette) {
                 ActionTile(
                     Modifier.weight(1f),
                     Icons.Rounded.ContentPasteGo,
-                    if (armedPushClip) "再点一次确认" else "推送剪贴板",
+                    if (armedPushClip) "再点一次确认" else "推送剪切板",
                     if (armedPushClip) "将立刻发到 Mac" else "双击确认防误发",
                     if (armedPushClip) p.amber else p.green,
                     p,
@@ -596,7 +612,7 @@ private fun HomeScreen(p: ApplePalette) {
                     } else {
                         armedPushClip = false
                         NXLinkDaemonService.sendCurrentClipboardNow(context)
-                        toast = "已推送当前剪贴板到 Mac"
+                        toast = "已推送当前剪切板到 Mac"
                     }
                 }
             }
@@ -629,14 +645,14 @@ private fun HomeScreen(p: ApplePalette) {
                         ReceivedFileRow(file, p) {
                             val uri = file.savedUri
                             if (uri == null) {
-                                toast = "已发送至 Mac 下载/NXLink"
+                                toast = "已发送至 Mac 下载目录"
                                 return@ReceivedFileRow
                             }
                             val i = Intent(Intent.ACTION_VIEW).apply {
                                 setDataAndType(uri, file.mimeType)
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }
-                            runCatching { context.startActivity(i) }.onFailure { toast = "已发送至 Mac 下载/NXLink" }
+                            runCatching { context.startActivity(i) }.onFailure { toast = "已发送至 Mac 下载目录" }
                         }
                         if (idx < shown.lastIndex) HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = p.divider)
                     }
@@ -653,9 +669,9 @@ private fun HomeScreen(p: ApplePalette) {
                     shown.forEachIndexed { idx, clip ->
                         RecentClipRow(clip, p) {
                             val copyText = clip.fullText ?: return@RecentClipRow
-                            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("NXLink", copyText))
+                            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("Laink", copyText))
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            toast = "已复制到剪贴板"
+                            toast = "已复制到剪切板"
                         }
                         if (idx < shown.lastIndex) HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = p.divider)
                     }
@@ -705,6 +721,7 @@ private fun HomeScreen(p: ApplePalette) {
             shizukuRunning = shizukuRunning,
             shizukuAuthed = shizukuAuthed,
             notifListenerGranted = notifListenerGranted,
+            onNotifSyncChanged = { notifSyncEnabled = it },
             onToast = { toast = it },
             onDismiss = { showSettings = false }
         )
@@ -1054,10 +1071,10 @@ private fun PairingBottomSheet(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(Icons.Rounded.Shield, null, tint = p.accent, modifier = Modifier.size(16.dp))
-                        Text("安全指纹", fontSize = 12.5.sp, color = p.inkSecondary)
+                        Text("安全码", fontSize = 12.5.sp, color = p.inkSecondary)
                         Spacer(Modifier.weight(1f))
                         Text(
-                            text = fp.formatted,
+                            text = fp.digits,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             fontFamily = FontFamily.Monospace,
@@ -1120,6 +1137,7 @@ private fun SettingsBottomSheet(
     shizukuRunning: Boolean,
     shizukuAuthed: Boolean,
     notifListenerGranted: Boolean,
+    onNotifSyncChanged: (Boolean) -> Unit,
     onToast: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1144,6 +1162,7 @@ private fun SettingsBottomSheet(
             SettingSwitchRow("验证码通知同步", "", notifSyncEnabled, p) { enabled ->
                 notifSyncEnabled = enabled
                 NXLinkPrefs.setNotificationSyncEnabled(context, enabled)
+                onNotifSyncChanged(enabled)
                 if (enabled && !notifListenerGranted) {
                     NXNotificationListenerService.openPermissionSettings(context)
                 }
@@ -1166,7 +1185,7 @@ private fun SettingsBottomSheet(
                 skipSensitive = it; NXLinkPrefs.setSkipSensitive(context, it)
             }
             HorizontalDivider(color = p.divider)
-            SettingSwitchRow("Mac 剪贴板截图同步", "", syncMacClipImages, p) {
+            SettingSwitchRow("Mac 剪切板截图同步", "", syncMacClipImages, p) {
                 syncMacClipImages = it; NXLinkPrefs.setSyncMacClipImages(context, it)
             }
             HorizontalDivider(color = p.divider)

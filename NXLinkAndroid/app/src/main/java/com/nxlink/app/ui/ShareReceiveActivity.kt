@@ -62,7 +62,7 @@ class ShareReceiveActivity : ComponentActivity() {
             val sharedText = intent?.getStringExtra(Intent.EXTRA_TEXT)
             if (!sharedText.isNullOrEmpty()) {
                 NXLinkDaemonService.sendText(this, sharedText)
-                Toast.makeText(this, "已发送到 Mac 剪贴板", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "已发送到 Mac 剪切板", Toast.LENGTH_SHORT).show()
                 finish()
                 return
             }

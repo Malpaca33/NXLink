@@ -60,11 +60,14 @@ class AirDropManager(
     companion object {
         private const val TAG = "NXLinkAirDrop"
         private const val BLE_CHUNK_BYTES = 16_384
-        private const val RFCOMM_CHUNK_BYTES = 32_768
+        private const val RFCOMM_CHUNK_BYTES = 65_536
+        private const val RFCOMM_BUFFER_BYTES = 65_536
         private const val TCP_CHUNK_BYTES = 245_760
         private const val TCP_CONNECT_TIMEOUT_MS = 1_800
         private const val TCP_PROBE_TIMEOUT_MS = 1_200
         private const val TCP_RACE_TIMEOUT_MS = 2_200L
+        private const val CHANNEL_PROBE_TIMEOUT_MS = 1_500L
+        private const val CHANNEL_PROBE_SOCKET_TIMEOUT_MS = 1_200
         private const val OUTBOUND_INITIAL_TCP_WAIT_MS = 2_500L
         private const val TCP_PROBE_LEN = 16
         private const val DECISION_TIMEOUT_MS = 20_000L
@@ -118,6 +121,13 @@ class AirDropManager(
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val probeServerLock = Any()
+    private var probeServerSocket: ServerSocket? = null
+    private var probeAcceptJob: Job? = null
+    private var channelProbeJob: Job? = null
+    private val channelTruthLock = Any()
+    private var localChannelTruth: ChannelTruth? = null
+    private var peerChannelTruth: ChannelTruth? = null
     @Volatile private var lastObservedApIsolation = false
 
     private data class OutboundFile(
@@ -236,20 +246,21 @@ class AirDropManager(
     }
 
     fun startNetworkMonitor() {
+        ensureProbeListener()
         if (networkCallback != null) return
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 lastObservedApIsolation = false
-                reprobeNetworkChannel()
+                reprobeNetworkChannel(resetPeerTruth = true)
             }
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
                 lastObservedApIsolation = false
-                reprobeNetworkChannel()
+                reprobeNetworkChannel(resetPeerTruth = true)
             }
             override fun onLost(network: Network) {
                 lastObservedApIsolation = false
-                reprobeNetworkChannel()
+                reprobeNetworkChannel(resetPeerTruth = true)
             }
         }
         val req = NetworkRequest.Builder()
@@ -263,24 +274,164 @@ class AirDropManager(
         }
     }
 
+    fun localProbeTcpPort(): Int? {
+        ensureProbeListener()
+        return synchronized(probeServerLock) {
+            probeServerSocket?.takeIf { !it.isClosed }?.localPort
+        }
+    }
+
+    private fun ensureProbeListener() {
+        synchronized(probeServerLock) {
+            val existing = probeServerSocket
+            if (existing != null && !existing.isClosed) return
+            val ss = runCatching {
+                ServerSocket(0).apply {
+                    reuseAddress = true
+                    soTimeout = 0
+                }
+            }.getOrNull() ?: return
+            probeServerSocket = ss
+            probeAcceptJob?.cancel()
+            probeAcceptJob = scope.launch(Dispatchers.IO) {
+                while (isActive && !ss.isClosed) {
+                    val accepted = runCatching { ss.accept() }.getOrNull() ?: break
+                    runCatching { accepted.close() }
+                }
+            }
+        }
+    }
+
     fun shutdown() {
+        channelProbeJob?.cancel()
+        channelProbeJob = null
+        synchronized(probeServerLock) {
+            probeAcceptJob?.cancel()
+            probeAcceptJob = null
+            runCatching { probeServerSocket?.close() }
+            probeServerSocket = null
+        }
         val cb = networkCallback ?: return
         networkCallback = null
         val cm = context.getSystemService(ConnectivityManager::class.java)
         runCatching { cm?.unregisterNetworkCallback(cb) }
     }
 
-    fun reprobeNetworkChannel() {
+    fun resetChannelTruth() {
+        channelProbeJob?.cancel()
+        channelProbeJob = null
+        synchronized(channelTruthLock) {
+            localChannelTruth = null
+            peerChannelTruth = null
+        }
+        lastObservedApIsolation = false
+        onChannelChanged(ActiveChannel.NONE, null, false)
+    }
+
+    fun onPeerPingPong(msg: PingPongMessage) {
+        val peerTruth = TransportNegotiation.truthFromWire(msg.reportedChannel, msg.apIsolated) ?: return
+        val client = clientProvider()
+        if (client == null || client.currentState != BleProximityClient.LinkState.ACTIVE) return
+        val reconciled = synchronized(channelTruthLock) {
+            peerChannelTruth = peerTruth
+            val local = localChannelTruth
+            if (local != null) TransportNegotiation.reconcileChannelTruth(local, peerTruth) else peerTruth
+        }
+        lastObservedApIsolation = reconciled.apIsolated
+        onChannelChanged(reconciled.channel, reconciled.hint, reconciled.apIsolated)
+    }
+
+    fun reprobeNetworkChannel(resetPeerTruth: Boolean = true) {
+        channelProbeJob?.cancel()
         val client = clientProvider()
         if (client == null || client.currentState != BleProximityClient.LinkState.ACTIVE) {
-            onChannelChanged(ActiveChannel.NONE, null, false)
+            resetChannelTruth()
             return
         }
-        val snap = collectLocalIpSnapshot()
-        val hasHighSpeed = snap.lanIps.isNotEmpty() || snap.vpnIps.isNotEmpty() || activeWifiNetwork() != null
-        val channel = if (hasHighSpeed && !lastObservedApIsolation) ActiveChannel.WIFI else ActiveChannel.BLE
-        val hint = if (lastObservedApIsolation) "热点可能开启了 AP 隔离" else null
-        onChannelChanged(channel, hint, lastObservedApIsolation)
+        if (resetPeerTruth) {
+            synchronized(channelTruthLock) {
+                peerChannelTruth = null
+            }
+        }
+        channelProbeJob = scope.launch(Dispatchers.IO) {
+            ensureProbeListener()
+            val snap = collectLocalIpSnapshot()
+            val wifiNet = activeWifiNetwork()
+            val peerPort = client.peerTcpPort
+            val peerLanIps = client.peerLanIps
+            val peerVpnIps = client.peerVpnIps
+            val candidates = if (peerPort > 0) {
+                TransportNegotiation.rankTcpCandidates(
+                    peerLanIps = peerLanIps,
+                    peerVpnIps = peerVpnIps,
+                    localLanIps = snap.lanIps,
+                    hasWifiNetwork = wifiNet != null
+                )
+            } else emptyList()
+            val reached = if (peerPort > 0 && candidates.isNotEmpty()) {
+                raceReachabilityTcpProbe(candidates, wifiNet, peerPort)
+            } else null
+            if (client.currentState != BleProximityClient.LinkState.ACTIVE) return@launch
+            val localTruth = TransportNegotiation.evaluateLocalProbe(
+                reachedCandidate = reached,
+                localLanIps = snap.lanIps,
+                peerLanIps = peerLanIps,
+                hasLocalWifi = wifiNet != null,
+                probedTcp = peerPort > 0 && candidates.isNotEmpty()
+            )
+            Log.i(TAG, "通道探测完成 local=${localTruth.reportedChannel} apIso=${localTruth.apIsolated} peerPort=$peerPort candidates=${candidates.size}")
+            publishLocalChannelTruth(client, localTruth, sendPing = true)
+        }
+    }
+
+    private fun publishLocalChannelTruth(client: BleProximityClient, localTruth: ChannelTruth, sendPing: Boolean) {
+        val reconciled = synchronized(channelTruthLock) {
+            localChannelTruth = localTruth
+            TransportNegotiation.reconcileChannelTruth(localTruth, peerChannelTruth)
+        }
+        lastObservedApIsolation = reconciled.apIsolated
+        if (sendPing) {
+            client.sendChannelPing(localTruth.reportedChannel, localTruth.apIsolated)
+        } else {
+            client.updateLocalChannelTruth(localTruth.reportedChannel, localTruth.apIsolated)
+        }
+        onChannelChanged(reconciled.channel, reconciled.hint, reconciled.apIsolated)
+    }
+
+    private suspend fun raceReachabilityTcpProbe(
+        candidates: List<TcpProbeCandidate>,
+        wifiNetwork: Network?,
+        port: Int
+    ): TcpProbeCandidate? = withContext(Dispatchers.IO) {
+        TransportNegotiation.raceCandidates(
+            candidates = candidates,
+            overallTimeoutMs = CHANNEL_PROBE_TIMEOUT_MS,
+            loopbackHeadStartMs = 60L,
+            probe = { candidate ->
+                val net = if (candidate.preferWifiNetwork) wifiNetwork else null
+                if (probeTcpConnect(candidate.ip, port, net)) true
+                else if (net != null && !candidate.isLoopback && probeTcpConnect(candidate.ip, port, null)) true
+                else null
+            },
+            cleanup = {}
+        )?.first
+    }
+
+    private suspend fun probeTcpConnect(ip: String, port: Int, network: Network?): Boolean {
+        val sock = Socket()
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { sock.close() }
+        }
+        return try {
+            network?.bindSocket(sock)
+            sock.connect(InetSocketAddress(ip, port), CHANNEL_PROBE_SOCKET_TIMEOUT_MS)
+            true
+        } catch (_: Exception) {
+            false
+        } finally {
+            cancelHandle?.dispose()
+            runCatching { sock.close() }
+        }
     }
 
     fun collectLocalIpSnapshot(): LocalIpSnapshot {
@@ -500,21 +651,20 @@ class AirDropManager(
                 } else null
             } else null
 
-            val outboundChannel = when {
-                initialSock != null && initialSock.inetAddress?.isLoopbackAddress == true -> ActiveChannel.USB
-                initialSock != null -> ActiveChannel.WIFI
-                else -> ActiveChannel.BLE
+            val outboundTruth = when {
+                initialSock != null && initialSock.inetAddress?.isLoopbackAddress == true ->
+                    ChannelTruth(ActiveChannel.USB, false, TransportNegotiation.CHANNEL_USB, ActiveChannel.USB.badge, null)
+                initialSock != null ->
+                    ChannelTruth(ActiveChannel.WIFI, false, TransportNegotiation.CHANNEL_WIFI, ActiveChannel.WIFI.badge, null)
+                else -> TransportNegotiation.evaluateLocalProbe(
+                    reachedCandidate = null,
+                    localLanIps = lanIps,
+                    peerLanIps = client.peerLanIps,
+                    hasLocalWifi = activeWifiNetwork() != null,
+                    probedTcp = tcpPort > 0
+                )
             }
-            val outboundApIsolated = initialSock == null &&
-                lanIps.isNotEmpty() &&
-                (TransportNegotiation.detectLikelyApIsolation(lanIps, client.peerLanIps, tcpSucceeded = false) ||
-                    lanIps.any { TransportNegotiation.isIphoneHotspotSubnet(it) })
-            lastObservedApIsolation = outboundApIsolated
-            onChannelChanged(
-                outboundChannel,
-                if (outboundApIsolated) "热点可能开启了 AP 隔离" else null,
-                outboundApIsolated
-            )
+            publishLocalChannelTruth(client, outboundTruth, sendPing = true)
 
             val startedAt = SystemClock.elapsedRealtime()
             val totalBytes = stagedFiles.sumOf { it.descriptor.sizeBytes }.coerceAtLeast(1L)
@@ -549,8 +699,8 @@ class AirDropManager(
         scope.launch(Dispatchers.IO) {
             try {
                 val decoder = FrameDecoder(65_536)
-                val buf = ByteArray(16_384)
-                val input = rf.inputStream
+                val buf = ByteArray(RFCOMM_BUFFER_BYTES)
+                val input = BufferedInputStream(rf.inputStream, RFCOMM_BUFFER_BYTES)
                 while (isActive && pendingOutbound.containsKey(pending.transferId)) {
                     val r = input.read(buf)
                     if (r < 0) break
@@ -629,11 +779,16 @@ class AirDropManager(
         var activeSock: Socket? = initialSock
         var tcpOut: OutputStream? = activeSock?.getOutputStream()
         var activeRfcomm: BluetoothSocket? = initialRfcomm
-        var rfcommOut: OutputStream? = runCatching { activeRfcomm?.outputStream }.getOrNull()
+        var rfcommOut: OutputStream? = runCatching { activeRfcomm?.outputStream?.let { BufferedOutputStream(it, RFCOMM_BUFFER_BYTES) } }.getOrNull()
+        var rfcommPauseHeld = false
+        if (activeRfcomm != null && rfcommOut != null) {
+            client.beginRfcommTransfer()
+            rfcommPauseHeld = true
+        }
         var transportLabel = when {
             activeSock != null -> "高速通道"
-            activeRfcomm != null -> "经典蓝牙高速"
-            else -> "蓝牙直连"
+            activeRfcomm != null -> "蓝牙"
+            else -> "蓝牙"
         }
         val tcpBuf = ByteArray(TCP_CHUNK_BYTES)
         val rfcommBuf = ByteArray(RFCOMM_CHUNK_BYTES)
@@ -741,12 +896,16 @@ class AirDropManager(
                             activeSock = null
                             tcpOut = null
                             synchronized(pending.stateLock) { pending.upgradeReady = false }
-                            transportLabel = if (activeRfcomm != null) "经典蓝牙高速" else "蓝牙直连（已降级续传）"
+                            transportLabel = if (activeRfcomm != null) "蓝牙" else "蓝牙（已降级续传）"
                         }, {
                             runCatching { activeRfcomm?.close() }
                             activeRfcomm = null
                             rfcommOut = null
-                            transportLabel = "蓝牙直连（已降级续传）"
+                            if (rfcommPauseHeld) {
+                                rfcommPauseHeld = false
+                                client.endRfcommTransfer()
+                            }
+                            transportLabel = "蓝牙（已降级续传）"
                         })
                         if (res == BleProximityClient.StreamSendResult.CLOSED) throw IllegalStateException(pending.failedError ?: "蓝牙链路中断")
                         if (res == BleProximityClient.StreamSendResult.PURGED) continue
@@ -780,13 +939,17 @@ class AirDropManager(
                         activeSock = null
                         tcpOut = null
                         synchronized(pending.stateLock) { pending.upgradeReady = false }
-                        transportLabel = if (activeRfcomm != null) "经典蓝牙高速" else "蓝牙直连（已降级续传）"
+                        transportLabel = if (activeRfcomm != null) "蓝牙" else "蓝牙（已降级续传）"
                         Log.w(TAG, "高速通道中断，降级蓝牙续传 transfer=${pending.transferId}")
                     }, {
                         runCatching { activeRfcomm?.close() }
                         activeRfcomm = null
                         rfcommOut = null
-                        transportLabel = "蓝牙直连（已降级续传）"
+                        if (rfcommPauseHeld) {
+                            rfcommPauseHeld = false
+                            client.endRfcommTransfer()
+                        }
+                        transportLabel = "蓝牙（已降级续传）"
                         Log.w(TAG, "经典蓝牙中断，降级 BLE 续传 transfer=${pending.transferId}")
                     })
                     if (res == BleProximityClient.StreamSendResult.CLOSED) throw IllegalStateException(pending.failedError ?: "蓝牙链路中断")
@@ -831,6 +994,9 @@ class AirDropManager(
                         runCatching { tcpOut?.flush() }
                         runCatching { activeSock?.shutdownOutput() }
                     }
+                    if (activeRfcomm != null) {
+                        runCatching { rfcommOut?.flush() }
+                    }
                 }
 
                 val pendingMaxBytes = pending.files
@@ -847,6 +1013,10 @@ class AirDropManager(
             transportLabel
         } finally {
             closeCurrentRaf()
+            if (rfcommPauseHeld) {
+                rfcommPauseHeld = false
+                client.endRfcommTransfer()
+            }
             runCatching { activeSock?.close() }
             runCatching { activeRfcomm?.close() }
         }
@@ -879,6 +1049,7 @@ class AirDropManager(
             val ok = runCatching {
                 val plain = StreamChunkCodec.encode(pending.transferId, fileIndex, offset.toInt(), slice)
                 rfcommOut.write(CryptoEngine.sealFrame(FrameType.STREAM_CHUNK, plain, key))
+                rfcommOut.flush()
             }.isSuccess
             if (ok) return BleProximityClient.StreamSendResult.SENT
             onRfcommDropped()
@@ -947,8 +1118,11 @@ class AirDropManager(
                 synchronized(session) { session.probingUpgrade = false }
                 val apIsolated = TransportNegotiation.detectLikelyApIsolation(localSnap.lanIps, upgrade.lanIps, tcpSucceeded = false)
                 if (apIsolated) {
-                    lastObservedApIsolation = true
-                    onChannelChanged(ActiveChannel.BLE, "热点可能开启了 AP 隔离", true)
+                    publishLocalChannelTruth(
+                        client,
+                        ChannelTruth(ActiveChannel.BLE, true, TransportNegotiation.CHANNEL_ISOLATED, "蓝牙 · Wi-Fi隔离", TransportNegotiation.AP_ISOLATION_HINT),
+                        sendPing = true
+                    )
                 }
                 return@launch
             }
@@ -962,8 +1136,12 @@ class AirDropManager(
                 session.speedMeter.reset(SystemClock.elapsedRealtime(), session.receivedBytes)
                 session.contiguousOffsetsLocked()
             }
-            lastObservedApIsolation = false
-            onChannelChanged(if (result.first.isLoopback) ActiveChannel.USB else ActiveChannel.WIFI, null, false)
+            val upgradedTruth = if (result.first.isLoopback) {
+                ChannelTruth(ActiveChannel.USB, false, TransportNegotiation.CHANNEL_USB, ActiveChannel.USB.badge, null)
+            } else {
+                ChannelTruth(ActiveChannel.WIFI, false, TransportNegotiation.CHANNEL_WIFI, ActiveChannel.WIFI.badge, null)
+            }
+            publishLocalChannelTruth(client, upgradedTruth, sendPing = true)
             val ackMsg = TransferUpgradeMessage(upgrade.transferId, upgrade.tcpPort, emptyList(), ack = true, ackedOffsets = offsets, upgradeEpoch = upgrade.upgradeEpoch)
             sendFrameOverInboundTcp(session, FrameType.TRANSFER_UPGRADE, ackMsg.toJsonBytes(), key)
             client.sendTransferUpgrade(ackMsg)
@@ -1055,9 +1233,13 @@ class AirDropManager(
                 raceVerifiedTcpConnect(candidates, wifiNet, offer.tcpPort, key, offer.transferId)
             } else null
 
-            val apIsolated = offer.tcpPort > 0 &&
-                TransportNegotiation.detectLikelyApIsolation(localSnap.lanIps, offer.lanIps, tcpResult != null)
-            lastObservedApIsolation = apIsolated
+            val inboundTruth = TransportNegotiation.evaluateLocalProbe(
+                reachedCandidate = tcpResult?.first,
+                localLanIps = localSnap.lanIps,
+                peerLanIps = offer.lanIps,
+                hasLocalWifi = wifiNet != null,
+                probedTcp = offer.tcpPort > 0
+            )
 
             val rfcommSock = if (tcpResult == null) {
                 val addr = offer.btClassicAddr ?: client.peerBtClassicAddr
@@ -1070,15 +1252,10 @@ class AirDropManager(
             val transport = when {
                 tcpResult != null && tcpResult.first.isLoopback -> "USB 高速"
                 tcpResult != null -> "Wi-Fi 高速"
-                rfcommSock != null -> "经典蓝牙高速"
-                else -> "蓝牙直连"
+                rfcommSock != null -> "蓝牙"
+                else -> "蓝牙"
             }
-            val activeChannel = when {
-                tcpResult != null && tcpResult.first.isLoopback -> ActiveChannel.USB
-                tcpResult != null -> ActiveChannel.WIFI
-                else -> ActiveChannel.BLE
-            }
-            onChannelChanged(activeChannel, if (apIsolated) "热点可能开启了 AP 隔离" else null, apIsolated)
+            publishLocalChannelTruth(client, inboundTruth, sendPing = true)
             val session = InboundSession(offer, transport, tempDir)
             session.tcpSocket = tcpResult?.second
             session.rfcommSocket = rfcommSock
@@ -1153,10 +1330,12 @@ class AirDropManager(
     }
 
     private suspend fun receiveViaRfcomm(sock: BluetoothSocket, session: InboundSession, key: ByteArray) = withContext(Dispatchers.IO) {
+        val pauseClient = clientProvider()
+        pauseClient?.beginRfcommTransfer()
         val decoder = FrameDecoder(300_008)
-        val buf = ByteArray(65_536)
+        val buf = ByteArray(RFCOMM_BUFFER_BYTES)
         try {
-            val input = sock.inputStream
+            val input = BufferedInputStream(sock.inputStream, RFCOMM_BUFFER_BYTES)
             while (inboundSessions.containsKey(session.offer.transferId) && !session.aborted) {
                 val r = input.read(buf)
                 if (r < 0) break
@@ -1173,6 +1352,7 @@ class AirDropManager(
         } catch (e: Exception) {
             Log.w(TAG, "RFCOMM receive ended: ${e.message}")
         } finally {
+            pauseClient?.endRfcommTransfer()
             synchronized(session) {
                 if (session.rfcommSocket === sock) session.rfcommSocket = null
             }
@@ -1504,7 +1684,7 @@ class AirDropManager(
             isVideo -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
             else -> MediaStore.Downloads.EXTERNAL_CONTENT_URI
         }
-        val relPath = if (isImage || isVideo) "${Environment.DIRECTORY_DCIM}/NXLink" else "${Environment.DIRECTORY_DOWNLOADS}/NXLink"
+        val relPath = if (isImage || isVideo) "${Environment.DIRECTORY_DCIM}/Laink" else "${Environment.DIRECTORY_DOWNLOADS}/Laink"
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
             put(MediaStore.MediaColumns.MIME_TYPE, mimeType)

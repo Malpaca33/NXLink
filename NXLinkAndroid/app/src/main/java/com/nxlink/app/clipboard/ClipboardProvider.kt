@@ -161,7 +161,7 @@ class SmartClipboardProvider(
             lastAppliedSha = sha
             lastObservedSha = sha
         }
-        val clip = ClipData.newPlainText("NXLink", text)
+        val clip = ClipData.newPlainText("Laink", text)
         mainHandler.post {
             runCatching { clipboardManager.setPrimaryClip(clip) }
                 .onFailure { Log.w(TAG, "setPrimaryClip failed: ${it.message}") }
